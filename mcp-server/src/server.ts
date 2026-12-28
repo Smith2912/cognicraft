@@ -78,6 +78,8 @@ const bulkOperationSchema = z.discriminatedUnion('type', [
     claim: claimInputSchema.optional(),
     acceptanceCriteria: z.array(acceptanceCriterionInputSchema).optional(),
     verification: verificationInputSchema.optional(),
+    linkedFiles: z.array(z.string()).optional(),
+    groupId: z.string().nullable().optional(),
   }),
   z.object({
     type: z.literal('UPDATE_NODE'),
@@ -96,6 +98,8 @@ const bulkOperationSchema = z.discriminatedUnion('type', [
     claim: claimInputSchema.nullable().optional(),
     acceptanceCriteria: z.array(acceptanceCriterionInputSchema).optional(),
     verification: verificationInputSchema.nullable().optional(),
+    linkedFiles: z.array(z.string()).optional(),
+    groupId: z.string().nullable().optional(),
   }),
   z.object({
     type: z.literal('DELETE_NODE'),
@@ -147,6 +151,7 @@ const varToString = (value: string | string[] | undefined): string => {
 
 export interface CreateCogniCraftMcpServerOptions {
   defaultStorePath?: string;
+  indexDbPath?: string;
 }
 
 export const createCogniCraftMcpServer = (
@@ -154,14 +159,14 @@ export const createCogniCraftMcpServer = (
 ): McpServer => {
   const getStore = (workspacePath?: string): CogniCraftStore => {
     if (workspacePath && workspacePath.trim().length > 0) {
-      return new CogniCraftStore(resolveStorePath(workspacePath));
+      return new CogniCraftStore(resolveStorePath(workspacePath), options.indexDbPath);
     }
-    return new CogniCraftStore(options.defaultStorePath || resolveStorePath());
+    return new CogniCraftStore(options.defaultStorePath || resolveStorePath(), options.indexDbPath);
   };
 
   const server = new McpServer({
     name: 'cognicraft',
-    version: '1.1.0',
+    version: '2.0.0',
   });
 
   // --- Project Tools (5) ---
@@ -579,6 +584,8 @@ export const createCogniCraftMcpServer = (
         claim: claimInputSchema.optional(),
         acceptanceCriteria: z.array(acceptanceCriterionInputSchema).optional(),
         verification: verificationInputSchema.optional(),
+        linkedFiles: z.array(z.string()).optional(),
+        groupId: z.string().nullable().optional(),
         workspacePath: workspacePathSchema,
       },
     },
@@ -600,7 +607,7 @@ export const createCogniCraftMcpServer = (
     'update_node',
     {
       title: 'Update Node',
-      description: 'Update any fields of an existing node (including claim, acceptanceCriteria, and verification).',
+      description: 'Update any fields of an existing node (including claim, acceptanceCriteria, verification, linkedFiles, and groupId).',
       inputSchema: {
         projectId: z.string().min(1),
         nodeId: z.string().min(1),
@@ -617,6 +624,8 @@ export const createCogniCraftMcpServer = (
         claim: claimInputSchema.nullable().optional(),
         acceptanceCriteria: z.array(acceptanceCriterionInputSchema).optional(),
         verification: verificationInputSchema.nullable().optional(),
+        linkedFiles: z.array(z.string()).optional(),
+        groupId: z.string().nullable().optional(),
         workspacePath: workspacePathSchema,
       },
     },
@@ -840,7 +849,171 @@ export const createCogniCraftMcpServer = (
     }
   );
 
-  // --- MCP Resources (4) ---
+  // --- Mission Control, Telemetry, Commands & Groups Tools (7) ---
+  server.registerTool(
+    'get_mission_state',
+    {
+      title: 'Get Mission Control State',
+      description: 'Return autopilot state, execution waves, active claims, pending proposals, groups, recent SQLite activity feed, and queued UI→Agent commands.',
+      inputSchema: {
+        projectId: z.string().min(1),
+        activityLimit: z.number().int().min(1).max(200).optional(),
+        commandStatus: z.enum(['pending', 'acked', 'all']).optional(),
+        workspacePath: workspacePathSchema,
+      },
+    },
+    async ({ projectId, activityLimit, commandStatus, workspacePath }) => {
+      try {
+        return jsonResult(
+          getStore(workspacePath).getMissionState(projectId, { activityLimit, commandStatus })
+        );
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
+
+  server.registerTool(
+    'log_activity',
+    {
+      title: 'Log Agent Activity Event',
+      description: 'Append a structured event to the global SQLite Mission Control activity stream.',
+      inputSchema: {
+        projectId: z.string().min(1),
+        actor: z.string().min(1),
+        message: z.string().min(1),
+        type: z.string().optional(),
+        nodeId: z.string().optional(),
+        metadata: z.record(z.string(), z.any()).optional(),
+        workspacePath: workspacePathSchema,
+      },
+    },
+    async ({ projectId, workspacePath, ...input }) => {
+      try {
+        return jsonResult(getStore(workspacePath).logActivity(projectId, input));
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
+
+  server.registerTool(
+    'poll_commands',
+    {
+      title: 'Poll UI→Agent Commands',
+      description: 'Read queued bidirectional commands issued from Mission Control (pause, resume, retry, dispatch, release).',
+      inputSchema: {
+        projectId: z.string().min(1),
+        status: z.enum(['pending', 'acked', 'all']).optional(),
+        limit: z.number().int().min(1).max(200).optional(),
+        workspacePath: workspacePathSchema,
+      },
+    },
+    async ({ projectId, status, limit, workspacePath }) => {
+      try {
+        return jsonResult(getStore(workspacePath).pollCommands(projectId, { status, limit }));
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
+
+  server.registerTool(
+    'ack_command',
+    {
+      title: 'Acknowledge UI Command',
+      description: 'Mark a queued Mission Control command as acknowledged after processing it.',
+      inputSchema: {
+        projectId: z.string().min(1),
+        commandId: z.string().min(1),
+        ackedBy: z.string().optional(),
+        note: z.string().optional(),
+        workspacePath: workspacePathSchema,
+      },
+    },
+    async ({ projectId, commandId, ackedBy, note, workspacePath }) => {
+      try {
+        return jsonResult(
+          getStore(workspacePath).ackCommand(projectId, { commandId, ackedBy, note })
+        );
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
+
+  server.registerTool(
+    'create_group',
+    {
+      title: 'Create Epic/Wave Group',
+      description: 'Group related canvas nodes into a collapsible epic or wave container.',
+      inputSchema: {
+        projectId: z.string().min(1),
+        title: z.string().min(1),
+        nodeIds: z.array(z.string()).optional(),
+        color: z.string().optional(),
+        collapsed: z.boolean().optional(),
+        workspacePath: workspacePathSchema,
+      },
+    },
+    async ({ projectId, workspacePath, ...input }) => {
+      try {
+        return jsonResult(getStore(workspacePath).createGroup(projectId, input));
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
+
+  server.registerTool(
+    'update_group',
+    {
+      title: 'Update Epic/Wave Group',
+      description: 'Rename, recolor, collapse/expand, resize, or reassign nodes in a group.',
+      inputSchema: {
+        projectId: z.string().min(1),
+        groupId: z.string().min(1),
+        title: z.string().min(1).optional(),
+        nodeIds: z.array(z.string()).optional(),
+        color: z.string().nullable().optional(),
+        collapsed: z.boolean().optional(),
+        x: z.number().optional(),
+        y: z.number().optional(),
+        width: z.number().optional(),
+        height: z.number().optional(),
+        workspacePath: workspacePathSchema,
+      },
+    },
+    async ({ projectId, groupId, workspacePath, ...updates }) => {
+      try {
+        return jsonResult(getStore(workspacePath).updateGroup(projectId, groupId, updates));
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
+
+  server.registerTool(
+    'delete_group',
+    {
+      title: 'Delete Epic/Wave Group',
+      description: 'Remove a group container while preserving all member nodes on the canvas.',
+      inputSchema: {
+        projectId: z.string().min(1),
+        groupId: z.string().min(1),
+        workspacePath: workspacePathSchema,
+      },
+    },
+    async ({ projectId, groupId, workspacePath }) => {
+      try {
+        return jsonResult(getStore(workspacePath).deleteGroup(projectId, groupId));
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
+
+  // --- MCP Resources (5) ---
   server.registerResource(
     'projects',
     'cognicraft://projects',
@@ -921,6 +1094,28 @@ export const createCogniCraftMcpServer = (
             uri: uri.href,
             mimeType: 'application/json',
             text: JSON.stringify(getStore().listProposals(projectId), null, 2),
+          },
+        ],
+      };
+    }
+  );
+
+  server.registerResource(
+    'project-mission',
+    new ResourceTemplate('cognicraft://project/{projectId}/mission', { list: undefined }),
+    {
+      title: 'CogniCraft Project Mission State',
+      description: 'Live autopilot state, execution waves, active claims, recent SQLite activity, and queued UI commands.',
+      mimeType: 'application/json',
+    },
+    async (uri, variables) => {
+      const projectId = varToString(variables.projectId);
+      return {
+        contents: [
+          {
+            uri: uri.href,
+            mimeType: 'application/json',
+            text: JSON.stringify(getStore().getMissionState(projectId), null, 2),
           },
         ],
       };

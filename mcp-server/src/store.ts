@@ -4,28 +4,230 @@ import os from 'node:os';
 import path from 'node:path';
 import { autoLayoutNodes, recomputeEdgeHandles } from './layout.js';
 import { generatePlanMarkdown, parseMarkdownToGraph } from './markdown.js';
+import { resolveIndexDbPath, withIndexDb } from './indexDb.js';
 import {
   AcceptanceCriterion,
+  ActivityEvent,
+  AutopilotState,
   EdgeData,
   GRID_SIZE,
   HandlePosition,
   NODE_HEIGHT,
   NODE_WIDTH,
   NodeData,
+  NodeGroup,
   NodeStatus,
   PlanProposal,
   ProjectRecord,
   ProjectSummary,
+  RuntimeLocalDocument,
   SpecCategory,
   StoreDocument,
   TaskClaim,
   TeamMember,
+  UiCommand,
   VerificationRecord,
   countStatuses,
   getSpecCategory,
   isClaimActive,
   isSafeHttpUrl,
 } from './types.js';
+
+const REPO_GITIGNORE_ENTRIES = ['runtime.local.json', '*.lock', '*.tmp', 'cache/'];
+
+const isRepoLocalStorePath = (storePath: string): boolean =>
+  path.basename(storePath) === 'plan.json' && path.basename(path.dirname(storePath)) === '.cognicraft';
+
+const getRuntimeLocalPath = (storePath: string): string =>
+  path.join(path.dirname(storePath), 'runtime.local.json');
+
+const getRepoGitignorePath = (storePath: string): string =>
+  path.join(path.dirname(storePath), '.gitignore');
+
+const getWorkspaceRootFromStorePath = (storePath: string): string | undefined =>
+  isRepoLocalStorePath(storePath) ? path.dirname(path.dirname(storePath)) : undefined;
+
+const sortObjectKeys = (value: unknown): unknown => {
+  if (Array.isArray(value)) {
+    return value.map(sortObjectKeys);
+  }
+  if (value && typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const key of Object.keys(value as Record<string, unknown>).sort()) {
+      const val = (value as Record<string, unknown>)[key];
+      if (val !== undefined) {
+        out[key] = sortObjectKeys(val);
+      }
+    }
+    return out;
+  }
+  return value;
+};
+
+const stableStringify = (value: unknown): string => `${JSON.stringify(sortObjectKeys(value), null, 2)}\n`;
+
+const compareById = (a: { id: string }, b: { id: string }): number => a.id.localeCompare(b.id);
+
+const emptyRuntimeDoc = (): RuntimeLocalDocument => ({
+  version: 1,
+  updatedAt: Date.now(),
+  claims: {},
+  autopilotStates: {},
+});
+
+const ensureRepoGitignore = (storePath: string): void => {
+  const gitignorePath = getRepoGitignorePath(storePath);
+  const existing = fs.existsSync(gitignorePath) ? fs.readFileSync(gitignorePath, 'utf8') : '';
+  const lines = existing
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  const existingSet = new Set(lines);
+  let changed = !fs.existsSync(gitignorePath);
+  for (const entry of REPO_GITIGNORE_ENTRIES) {
+    if (!existingSet.has(entry)) {
+      lines.push(entry);
+      changed = true;
+    }
+  }
+  if (changed) {
+    fs.writeFileSync(gitignorePath, `${lines.join('\n')}\n`, 'utf8');
+  }
+};
+
+const atomicWriteText = (filePath: string, content: string): void => {
+  const dir = path.dirname(filePath);
+  fs.mkdirSync(dir, { recursive: true });
+  const tmpPath = `${filePath}.${process.pid}.${crypto.randomUUID()}.tmp`;
+  try {
+    fs.writeFileSync(tmpPath, content, 'utf8');
+    fs.renameSync(tmpPath, filePath);
+  } catch (error) {
+    if (fs.existsSync(tmpPath)) {
+      try {
+        fs.unlinkSync(tmpPath);
+      } catch {
+        // ignore cleanup errors
+      }
+    }
+    throw error;
+  }
+};
+
+export interface MissionWaveSummary {
+  wave: number;
+  total: number;
+  done: number;
+  inProgress: number;
+  blocked: number;
+  todo: number;
+  nodeIds: string[];
+  nodes: Array<{
+    id: string;
+    title: string;
+    status: NodeStatus;
+    claim?: TaskClaim;
+    groupId?: string;
+    verificationStatus?: VerificationRecord['status'];
+  }>;
+}
+
+export const computeProjectWaves = (
+  nodes: NodeData[],
+  edges: EdgeData[]
+): { waves: MissionWaveSummary[]; currentWave: number } => {
+  if (nodes.length === 0) {
+    return { waves: [], currentWave: 0 };
+  }
+
+  const nodeIds = new Set(nodes.map((n) => n.id));
+  const incomingCount = new Map<string, number>();
+  const outgoing = new Map<string, string[]>();
+  const depth = new Map<string, number>();
+
+  for (const node of nodes) {
+    incomingCount.set(node.id, 0);
+    outgoing.set(node.id, []);
+    depth.set(node.id, 0);
+  }
+
+  for (const edge of edges) {
+    if (!nodeIds.has(edge.sourceId) || !nodeIds.has(edge.targetId) || edge.sourceId === edge.targetId) {
+      continue;
+    }
+    outgoing.get(edge.sourceId)!.push(edge.targetId);
+    incomingCount.set(edge.targetId, (incomingCount.get(edge.targetId) ?? 0) + 1);
+  }
+
+  const queue: string[] = [];
+  for (const [id, count] of incomingCount.entries()) {
+    if (count === 0) queue.push(id);
+  }
+
+  const visited = new Set<string>();
+  let head = 0;
+  while (head < queue.length) {
+    const id = queue[head]!;
+    head += 1;
+    visited.add(id);
+    const currentDepth = depth.get(id) ?? 0;
+    for (const next of outgoing.get(id) ?? []) {
+      if (currentDepth + 1 > (depth.get(next) ?? 0)) {
+        depth.set(next, currentDepth + 1);
+      }
+      const nextCount = (incomingCount.get(next) ?? 1) - 1;
+      incomingCount.set(next, nextCount);
+      if (nextCount === 0) {
+        queue.push(next);
+      }
+    }
+  }
+
+  if (visited.size < nodes.length) {
+    const maxAssigned = Math.max(0, ...Array.from(visited).map((id) => depth.get(id) ?? 0));
+    const fallbackWave = visited.size > 0 ? maxAssigned + 1 : 0;
+    for (const node of nodes) {
+      if (!visited.has(node.id)) {
+        depth.set(node.id, fallbackWave);
+      }
+    }
+  }
+
+  const buckets = new Map<number, NodeData[]>();
+  for (const node of nodes) {
+    const waveIdx = depth.get(node.id) ?? 0;
+    const list = buckets.get(waveIdx) ?? [];
+    list.push(node);
+    buckets.set(waveIdx, list);
+  }
+
+  const sortedWaveKeys = Array.from(buckets.keys()).sort((a, b) => a - b);
+  const waves: MissionWaveSummary[] = sortedWaveKeys.map((waveKey, idx) => {
+    const bucket = (buckets.get(waveKey) ?? []).slice().sort((a, b) => a.title.localeCompare(b.title));
+    const counts = countStatuses(bucket);
+    return {
+      wave: idx + 1,
+      total: bucket.length,
+      done: counts.done,
+      inProgress: counts.inProgress,
+      blocked: counts.blocked,
+      todo: counts.todo,
+      nodeIds: bucket.map((n) => n.id),
+      nodes: bucket.map((n) => ({
+        id: n.id,
+        title: n.title,
+        status: n.status,
+        claim: n.claim,
+        groupId: n.groupId,
+        verificationStatus: n.verification?.status,
+      })),
+    };
+  });
+
+  const activeWave = waves.find((w) => w.done < w.total);
+  const currentWave = activeWave ? activeWave.wave : waves[waves.length - 1]?.wave ?? 0;
+  return { waves, currentWave };
+};
 
 const LOCK_MAX_RETRIES = 80;
 const LOCK_RETRY_MS = 20;
@@ -152,7 +354,7 @@ const normalizeTeamMembers = (teamMembers?: TeamMember[]): TeamMember[] => {
   return Array.from(seen.values());
 };
 
-const summarizeProject = (project: ProjectRecord): ProjectSummary => ({
+const summarizeProject = (project: ProjectRecord, workspacePath?: string): ProjectSummary => ({
   id: project.id,
   name: project.name,
   ownerUsername: project.ownerUsername,
@@ -163,7 +365,10 @@ const summarizeProject = (project: ProjectRecord): ProjectSummary => ({
   teamMembers: project.teamMembers,
   nodeCount: project.nodes.length,
   edgeCount: project.edges.length,
+  groupCount: (project.groups || []).length,
   pendingProposalCount: (project.proposals || []).filter((p) => p.status === 'pending').length,
+  autopilotState: project.autopilotState === 'paused' ? 'paused' : 'running',
+  workspacePath: workspacePath || project.workspacePath,
   statusCounts: countStatuses(project.nodes),
 });
 
@@ -204,6 +409,8 @@ export interface CreateNodeInput {
   claim?: Partial<TaskClaim>;
   acceptanceCriteria?: AcceptanceCriterionInput[];
   verification?: Partial<VerificationRecord>;
+  linkedFiles?: string[];
+  groupId?: string | null;
 }
 
 export interface UpdateNodeInput {
@@ -220,6 +427,8 @@ export interface UpdateNodeInput {
   claim?: Partial<TaskClaim> | null;
   acceptanceCriteria?: AcceptanceCriterionInput[];
   verification?: Partial<VerificationRecord> | null;
+  linkedFiles?: string[];
+  groupId?: string | null;
 }
 
 export interface SubtaskInput {
@@ -257,9 +466,64 @@ export type BulkOperation =
 
 export class CogniCraftStore {
   public readonly storePath: string;
+  public readonly indexDbPath: string;
+  public readonly isRepoLocal: boolean;
+  public readonly workspacePath?: string;
 
-  constructor(storePath?: string) {
+  constructor(storePath?: string, indexDbPath?: string) {
     this.storePath = storePath ? path.resolve(storePath) : resolveStorePath();
+    this.indexDbPath = resolveIndexDbPath(indexDbPath);
+    this.isRepoLocal = isRepoLocalStorePath(this.storePath);
+    this.workspacePath = getWorkspaceRootFromStorePath(this.storePath);
+  }
+
+  private recordActivity(input: {
+    projectId: string;
+    type: string;
+    actor: string;
+    message: string;
+    nodeId?: string;
+    metadata?: Record<string, any>;
+  }): ActivityEvent {
+    return withIndexDb((db) => db.logActivity(input), this.indexDbPath);
+  }
+
+  private syncWorkspaceRegistration(doc: StoreDocument): void {
+    if (!this.isRepoLocal || !this.workspacePath) return;
+    const primaryName = doc.projects[0]?.name || path.basename(this.workspacePath);
+    withIndexDb(
+      (db) =>
+        db.registerWorkspace({
+          workspacePath: this.workspacePath!,
+          storePath: this.storePath,
+          name: primaryName,
+          lastOpenedAt: Date.now(),
+        }),
+      this.indexDbPath
+    );
+  }
+
+  private readRuntimeLocal(): RuntimeLocalDocument {
+    const runtimePath = getRuntimeLocalPath(this.storePath);
+    if (!fs.existsSync(runtimePath)) {
+      return emptyRuntimeDoc();
+    }
+    try {
+      const raw = fs.readFileSync(runtimePath, 'utf8');
+      if (!raw.trim()) return emptyRuntimeDoc();
+      const parsed = JSON.parse(raw) as Partial<RuntimeLocalDocument>;
+      return {
+        version: 1,
+        updatedAt: typeof parsed.updatedAt === 'number' ? parsed.updatedAt : Date.now(),
+        claims: parsed.claims && typeof parsed.claims === 'object' ? parsed.claims : {},
+        autopilotStates:
+          parsed.autopilotStates && typeof parsed.autopilotStates === 'object'
+            ? parsed.autopilotStates
+            : {},
+      };
+    } catch {
+      return emptyRuntimeDoc();
+    }
   }
 
   private withStoreLock<T>(fn: () => T): T {
@@ -318,37 +582,108 @@ export class CogniCraftStore {
     if (!parsed || !Array.isArray(parsed.projects)) {
       return emptyStore();
     }
+    const runtime = this.isRepoLocal ? this.readRuntimeLocal() : null;
     return {
       version: 1,
       updatedAt: typeof parsed.updatedAt === 'number' ? parsed.updatedAt : Date.now(),
-      projects: parsed.projects.map((p) => ({
-        ...p,
-        nodes: Array.isArray(p.nodes) ? p.nodes : [],
-        edges: Array.isArray(p.edges) ? p.edges : [],
-        proposals: Array.isArray(p.proposals) ? p.proposals : [],
-      })),
+      projects: parsed.projects.map((p) => {
+        const projectClaims = runtime?.claims?.[p.id];
+        const runtimeAutopilot = runtime?.autopilotStates?.[p.id];
+        const nodes = (Array.isArray(p.nodes) ? p.nodes : []).map((node) => {
+          if (runtime) {
+            const localClaim = projectClaims?.[node.id];
+            if (localClaim) {
+              return { ...node, claim: localClaim };
+            }
+          }
+          return node;
+        });
+        return {
+          ...p,
+          nodes,
+          edges: Array.isArray(p.edges) ? p.edges : [],
+          proposals: Array.isArray(p.proposals) ? p.proposals : [],
+          groups: Array.isArray(p.groups) ? p.groups : [],
+          autopilotState:
+            runtimeAutopilot === 'paused' || runtimeAutopilot === 'running'
+              ? runtimeAutopilot
+              : p.autopilotState === 'paused'
+              ? 'paused'
+              : 'running',
+          workspacePath: this.workspacePath || p.workspacePath,
+        };
+      }),
     };
   }
 
   private write(doc: StoreDocument): void {
-    const dir = path.dirname(this.storePath);
-    fs.mkdirSync(dir, { recursive: true });
-    doc.updatedAt = Date.now();
-    const tmpPath = `${this.storePath}.${process.pid}.${crypto.randomUUID()}.tmp`;
-    const serialized = JSON.stringify(doc, null, 2);
-    try {
-      fs.writeFileSync(tmpPath, serialized, 'utf8');
-      fs.renameSync(tmpPath, this.storePath);
-    } catch (error) {
-      if (fs.existsSync(tmpPath)) {
-        try {
-          fs.unlinkSync(tmpPath);
-        } catch {
-          // ignore cleanup errors
-        }
-      }
-      throw error;
+    const now = Date.now();
+    doc.updatedAt = now;
+
+    if (this.isRepoLocal) {
+      ensureRepoGitignore(this.storePath);
+      const runtimeDoc: RuntimeLocalDocument = {
+        version: 1,
+        updatedAt: now,
+        claims: {},
+        autopilotStates: {},
+      };
+
+      const cleanProjects = doc.projects
+        .slice()
+        .sort(compareById)
+        .map((project) => {
+          const projectClaims: Record<string, TaskClaim> = {};
+          const cleanNodes = project.nodes
+            .slice()
+            .sort(compareById)
+            .map((node) => {
+              if (node.claim) {
+                projectClaims[node.id] = node.claim;
+              }
+              const { claim: _ignoredClaim, ...cleanNode } = node;
+              return cleanNode as NodeData;
+            });
+
+          if (Object.keys(projectClaims).length > 0) {
+            runtimeDoc.claims[project.id] = projectClaims;
+          }
+          runtimeDoc.autopilotStates[project.id] =
+            project.autopilotState === 'paused' ? 'paused' : 'running';
+
+          const { autopilotState: _ignoredAutopilot, workspacePath: _ignoredWp, ...cleanProject } = project;
+          return {
+            ...cleanProject,
+            nodes: cleanNodes,
+            edges: project.edges.slice().sort(compareById),
+            groups: (project.groups || []).slice().sort(compareById),
+            proposals: (project.proposals || []).slice().sort(compareById),
+          };
+        });
+
+      const planDoc: StoreDocument = {
+        version: 1,
+        updatedAt: now,
+        projects: cleanProjects,
+      };
+      atomicWriteText(this.storePath, stableStringify(planDoc));
+      atomicWriteText(getRuntimeLocalPath(this.storePath), stableStringify(runtimeDoc));
+      this.syncWorkspaceRegistration(doc);
+      return;
     }
+
+    const sortedDoc: StoreDocument = {
+      version: 1,
+      updatedAt: now,
+      projects: doc.projects.slice().sort(compareById).map((project) => ({
+        ...project,
+        nodes: project.nodes.slice().sort(compareById),
+        edges: project.edges.slice().sort(compareById),
+        groups: (project.groups || []).slice().sort(compareById),
+        proposals: (project.proposals || []).slice().sort(compareById),
+      })),
+    };
+    atomicWriteText(this.storePath, stableStringify(sortedDoc));
   }
 
   private findProjectOrThrow(doc: StoreDocument, projectId: string): ProjectRecord {
@@ -364,13 +699,13 @@ export class CogniCraftStore {
     return {
       storePath: this.storePath,
       updatedAt: doc.updatedAt,
-      projects: doc.projects.map(summarizeProject),
+      projects: doc.projects.map((p) => summarizeProject(p, this.workspacePath)),
     };
   }
 
   public getProject(projectId: string): ProjectSummary {
     const doc = this.read();
-    return summarizeProject(this.findProjectOrThrow(doc, projectId));
+    return summarizeProject(this.findProjectOrThrow(doc, projectId), this.workspacePath);
   }
 
   public createProject(input: {
@@ -400,10 +735,19 @@ export class CogniCraftStore {
         nodes: [],
         edges: [],
         proposals: [],
+        groups: [],
+        autopilotState: 'running',
+        workspacePath: this.workspacePath,
       };
       doc.projects.push(project);
       this.write(doc);
-      return summarizeProject(project);
+      this.recordActivity({
+        projectId: project.id,
+        type: 'project_created',
+        actor: project.ownerUsername,
+        message: `Created project "${project.name}"`,
+      });
+      return summarizeProject(project, this.workspacePath);
     });
   }
 
@@ -436,7 +780,13 @@ export class CogniCraftStore {
       }
       project.updatedAt = Date.now();
       this.write(doc);
-      return summarizeProject(project);
+      this.recordActivity({
+        projectId: project.id,
+        type: 'project_updated',
+        actor: 'agent',
+        message: `Updated project "${project.name}"`,
+      });
+      return summarizeProject(project, this.workspacePath);
     });
   }
 
@@ -447,8 +797,14 @@ export class CogniCraftStore {
       if (idx === -1) {
         throw new Error(`Project not found: ${projectId}`);
       }
-      doc.projects.splice(idx, 1);
+      const [removed] = doc.projects.splice(idx, 1);
       this.write(doc);
+      this.recordActivity({
+        projectId,
+        type: 'project_deleted',
+        actor: 'agent',
+        message: `Deleted project "${removed?.name || projectId}"`,
+      });
       return { deleted: true, projectId };
     });
   }
@@ -458,20 +814,27 @@ export class CogniCraftStore {
     project: ProjectSummary;
     nodes: NodeData[];
     edges: EdgeData[];
+    groups: NodeGroup[];
     proposals: PlanProposal[];
-    stats: { nodeCount: number; edgeCount: number; statusCounts: ReturnType<typeof countStatuses> };
+    autopilotState: AutopilotState;
+    stats: { nodeCount: number; edgeCount: number; groupCount: number; statusCounts: ReturnType<typeof countStatuses> };
   } {
     const doc = this.read();
     const project = this.findProjectOrThrow(doc, projectId);
+    const groups = project.groups || [];
+    const autopilotState: AutopilotState = project.autopilotState === 'paused' ? 'paused' : 'running';
     return {
       storePath: this.storePath,
-      project: summarizeProject(project),
+      project: summarizeProject(project, this.workspacePath),
       nodes: project.nodes,
       edges: project.edges,
+      groups,
       proposals: project.proposals || [],
+      autopilotState,
       stats: {
         nodeCount: project.nodes.length,
         edgeCount: project.edges.length,
+        groupCount: groups.length,
         statusCounts: countStatuses(project.nodes),
       },
     };
@@ -618,8 +981,19 @@ export class CogniCraftStore {
           ? normalizeCriteria(input.acceptanceCriteria)
           : undefined,
       verification: sanitizeVerification(input.verification),
+      linkedFiles:
+        input.linkedFiles && input.linkedFiles.length > 0
+          ? sanitizeStringList(input.linkedFiles)
+          : undefined,
+      groupId: input.groupId?.trim() || undefined,
     };
     project.nodes.push(node);
+    if (node.groupId && Array.isArray(project.groups)) {
+      const group = project.groups.find((g) => g.id === node.groupId);
+      if (group && !group.nodeIds.includes(node.id)) {
+        group.nodeIds.push(node.id);
+      }
+    }
     return node;
   }
 
@@ -655,6 +1029,28 @@ export class CogniCraftStore {
       node.verification =
         updates.verification === null ? undefined : sanitizeVerification(updates.verification);
     }
+    if (updates.linkedFiles !== undefined) {
+      const files = sanitizeStringList(updates.linkedFiles);
+      node.linkedFiles = files.length > 0 ? files : undefined;
+    }
+    if (updates.groupId !== undefined) {
+      const nextGroupId = updates.groupId === null ? undefined : updates.groupId.trim() || undefined;
+      if (node.groupId !== nextGroupId) {
+        if (node.groupId && Array.isArray(project.groups)) {
+          const prevGroup = project.groups.find((g) => g.id === node.groupId);
+          if (prevGroup) {
+            prevGroup.nodeIds = prevGroup.nodeIds.filter((id) => id !== node.id);
+          }
+        }
+        node.groupId = nextGroupId;
+        if (nextGroupId && Array.isArray(project.groups)) {
+          const nextGroup = project.groups.find((g) => g.id === nextGroupId);
+          if (nextGroup && !nextGroup.nodeIds.includes(node.id)) {
+            nextGroup.nodeIds.push(node.id);
+          }
+        }
+      }
+    }
     return node;
   }
 
@@ -662,6 +1058,11 @@ export class CogniCraftStore {
     const idx = project.nodes.findIndex((n) => n.id === nodeId);
     if (idx === -1) throw new Error(`Node not found: ${nodeId}`);
     project.nodes.splice(idx, 1);
+    if (Array.isArray(project.groups)) {
+      for (const group of project.groups) {
+        group.nodeIds = group.nodeIds.filter((id) => id !== nodeId);
+      }
+    }
     const beforeEdges = project.edges.length;
     project.edges = project.edges.filter((e) => e.sourceId !== nodeId && e.targetId !== nodeId);
     return { deletedNodeId: nodeId, removedEdges: beforeEdges - project.edges.length };
@@ -942,6 +1343,13 @@ export class CogniCraftStore {
       const result = this.applyBulkOperations(project, input.operations, input.autoLayout);
       project.updatedAt = Date.now();
       this.write(doc);
+      this.recordActivity({
+        projectId,
+        type: 'bulk_applied',
+        actor: 'agent',
+        message: `Applied ${result.appliedCount} bulk operation(s)`,
+        metadata: { appliedCount: result.appliedCount, nodeCount: result.nodeCount, edgeCount: result.edgeCount },
+      });
       return result;
     });
   }
@@ -954,6 +1362,12 @@ export class CogniCraftStore {
       project.edges = recomputeEdgeHandles(project.nodes, project.edges);
       project.updatedAt = Date.now();
       this.write(doc);
+      this.recordActivity({
+        projectId,
+        type: 'layout_applied',
+        actor: 'agent',
+        message: `Auto-laid out ${project.nodes.length} node(s)`,
+      });
       return { nodeCount: project.nodes.length, nodes: project.nodes };
     });
   }
@@ -973,7 +1387,12 @@ export class CogniCraftStore {
     }
   ):
     | { claimed: true; node: NodeData; upstreamNodes: NodeData[]; downstreamNodes: NodeData[] }
-    | { claimed: false; reason: 'no_ready_tasks' | 'already_done' | 'already_claimed'; existingClaim?: TaskClaim; nodeId?: string } {
+    | {
+        claimed: false;
+        reason: 'no_ready_tasks' | 'already_done' | 'already_claimed' | 'autopilot_paused';
+        existingClaim?: TaskClaim;
+        nodeId?: string;
+      } {
     const agentId = input.agentId?.trim();
     if (!agentId) throw new Error('agentId is required');
     const prUrl = assertSafeUrlOrUndefined(input.prUrl, 'prUrl');
@@ -983,6 +1402,10 @@ export class CogniCraftStore {
       const doc = this.read();
       const project = this.findProjectOrThrow(doc, projectId);
       const now = Date.now();
+
+      if (project.autopilotState === 'paused' && !input.force) {
+        return { claimed: false, reason: 'autopilot_paused', nodeId: input.nodeId };
+      }
 
       let target: NodeData | undefined;
       if (input.nodeId) {
@@ -1023,6 +1446,14 @@ export class CogniCraftStore {
       };
       project.updatedAt = now;
       this.write(doc);
+      this.recordActivity({
+        projectId,
+        type: 'task_claimed',
+        actor: agentId,
+        nodeId: target.id,
+        message: `Claimed "${target.title}"`,
+        metadata: { branch: target.claim.branch, threadId: target.claim.threadId },
+      });
 
       const upstreamIds = new Set(project.edges.filter((e) => e.targetId === target!.id).map((e) => e.sourceId));
       const downstreamIds = new Set(project.edges.filter((e) => e.sourceId === target!.id).map((e) => e.targetId));
@@ -1076,6 +1507,13 @@ export class CogniCraftStore {
 
       project.updatedAt = now;
       this.write(doc);
+      this.recordActivity({
+        projectId,
+        type: 'task_released',
+        actor: input.agentId?.trim() || 'agent',
+        nodeId: node.id,
+        message: `Released "${node.title}" → ${nextStatus}${input.reason?.trim() ? ` (${input.reason.trim()})` : ''}`,
+      });
       return { released: true, node };
     });
   }
@@ -1134,6 +1572,14 @@ export class CogniCraftStore {
 
       project.updatedAt = now;
       this.write(doc);
+      this.recordActivity({
+        projectId,
+        type: 'task_verified',
+        actor: input.verifiedBy?.trim() || 'agent',
+        nodeId: node.id,
+        message: `Verification ${input.status.toUpperCase()} for "${node.title}": ${input.summary.trim()}`,
+        metadata: { status: input.status, command: input.command?.trim() || undefined },
+      });
       return node;
     });
   }
@@ -1215,6 +1661,14 @@ export class CogniCraftStore {
 
       project.updatedAt = now;
       this.write(doc);
+      this.recordActivity({
+        projectId,
+        type: 'task_completed',
+        actor: input.agentId?.trim() || input.verifiedBy?.trim() || 'agent',
+        nodeId: node.id,
+        message: `Completed "${node.title}"${newlyUnlockedTasks.length > 0 ? ` · unlocked ${newlyUnlockedTasks.length} task(s)` : ''}`,
+        metadata: { newlyUnlockedIds: newlyUnlockedTasks.map((t) => t.id) },
+      });
       return { completedNode: node, newlyUnlockedTasks };
     });
   }
@@ -1263,6 +1717,13 @@ export class CogniCraftStore {
       project.proposals = [...(project.proposals || []), proposal];
       project.updatedAt = Date.now();
       this.write(doc);
+      this.recordActivity({
+        projectId,
+        type: 'proposal_created',
+        actor: proposedBy,
+        message: `Proposed plan "${title}" (${input.operations.length} op(s))`,
+        metadata: { proposalId: proposal.id },
+      });
 
       const summary = {
         total: input.operations.length,
@@ -1321,6 +1782,13 @@ export class CogniCraftStore {
         proposal.reviewNote = input.reviewNote?.trim() || undefined;
         project.updatedAt = now;
         this.write(doc);
+        this.recordActivity({
+          projectId,
+          type: 'proposal_rejected',
+          actor: 'reviewer',
+          message: `Rejected proposal "${proposal.title}"`,
+          metadata: { proposalId: proposal.id },
+        });
         return { proposal };
       }
 
@@ -1334,7 +1802,287 @@ export class CogniCraftStore {
       proposal.reviewNote = input.reviewNote?.trim() || undefined;
       project.updatedAt = now;
       this.write(doc);
+      this.recordActivity({
+        projectId,
+        type: 'proposal_approved',
+        actor: 'reviewer',
+        message: `Approved proposal "${proposal.title}" (${result.appliedCount} op(s))`,
+        metadata: { proposalId: proposal.id },
+      });
       return { proposal, ...result };
+    });
+  }
+
+  // --- V2 Mission Control, Telemetry, Commands & Groups ---
+
+  public setAutopilotState(
+    projectId: string,
+    state: AutopilotState,
+    actor = 'ui',
+    reason?: string
+  ): { projectId: string; autopilotState: AutopilotState; updatedAt: number } {
+    return this.withStoreLock(() => {
+      const doc = this.read();
+      const project = this.findProjectOrThrow(doc, projectId);
+      const nextState: AutopilotState = state === 'paused' ? 'paused' : 'running';
+      project.autopilotState = nextState;
+      project.updatedAt = Date.now();
+      this.write(doc);
+      this.recordActivity({
+        projectId,
+        type: 'autopilot_changed',
+        actor,
+        message: `Autopilot set to ${nextState}${reason?.trim() ? `: ${reason.trim()}` : ''}`,
+        metadata: { autopilotState: nextState },
+      });
+      return { projectId, autopilotState: nextState, updatedAt: project.updatedAt };
+    });
+  }
+
+  public getMissionState(
+    projectId: string,
+    options: { activityLimit?: number; commandStatus?: 'pending' | 'acked' | 'all' } = {}
+  ): {
+    project: ProjectSummary;
+    autopilotState: AutopilotState;
+    waves: MissionWaveSummary[];
+    currentWave: number;
+    readySummary: ReturnType<CogniCraftStore['computeReadyTasks']>;
+    activeClaims: Array<{ nodeId: string; title: string; claim: TaskClaim }>;
+    pendingProposals: PlanProposal[];
+    groups: NodeGroup[];
+    recentActivity: ActivityEvent[];
+    commands: UiCommand[];
+  } {
+    const doc = this.read();
+    const project = this.findProjectOrThrow(doc, projectId);
+    const now = Date.now();
+    const readySummary = this.computeReadyTasks(project, now);
+    const { waves, currentWave } = computeProjectWaves(project.nodes, project.edges);
+    const activeClaims = project.nodes
+      .filter((n) => isClaimActive(n.claim, now))
+      .map((n) => ({ nodeId: n.id, title: n.title, claim: n.claim! }));
+    const pendingProposals = (project.proposals || []).filter((p) => p.status === 'pending');
+
+    const { recentActivity, commands } = withIndexDb(
+      (db) => ({
+        recentActivity: db.listActivity(projectId, { limit: options.activityLimit ?? 40 }),
+        commands: db.pollCommands(projectId, { status: options.commandStatus ?? 'pending', limit: 50 }),
+      }),
+      this.indexDbPath
+    );
+
+    return {
+      project: summarizeProject(project, this.workspacePath),
+      autopilotState: project.autopilotState === 'paused' ? 'paused' : 'running',
+      waves,
+      currentWave,
+      readySummary,
+      activeClaims,
+      pendingProposals,
+      groups: project.groups || [],
+      recentActivity,
+      commands,
+    };
+  }
+
+  public logActivity(
+    projectId: string,
+    input: {
+      type?: string;
+      actor: string;
+      message: string;
+      nodeId?: string;
+      metadata?: Record<string, any>;
+    }
+  ): ActivityEvent {
+    const doc = this.read();
+    this.findProjectOrThrow(doc, projectId);
+    if (!input.message?.trim()) throw new Error('Activity message is required');
+    return this.recordActivity({
+      projectId,
+      type: input.type?.trim() || 'custom',
+      actor: input.actor?.trim() || 'agent',
+      message: input.message.trim(),
+      nodeId: input.nodeId?.trim() || undefined,
+      metadata: input.metadata,
+    });
+  }
+
+  public pollCommands(
+    projectId: string,
+    options: { status?: 'pending' | 'acked' | 'all'; limit?: number } = {}
+  ): { total: number; commands: UiCommand[] } {
+    const doc = this.read();
+    this.findProjectOrThrow(doc, projectId);
+    const commands = withIndexDb((db) => db.pollCommands(projectId, options), this.indexDbPath);
+    return { total: commands.length, commands };
+  }
+
+  public ackCommand(
+    projectId: string,
+    input: { commandId: string; ackedBy?: string; note?: string }
+  ): UiCommand {
+    const doc = this.read();
+    this.findProjectOrThrow(doc, projectId);
+    const updated = withIndexDb(
+      (db) =>
+        db.ackCommand(input.commandId, {
+          projectId,
+          ackedBy: input.ackedBy,
+          note: input.note,
+        }),
+      this.indexDbPath
+    );
+    if (!updated) {
+      throw new Error(`Command not found: ${input.commandId}`);
+    }
+    this.recordActivity({
+      projectId,
+      type: 'command_acked',
+      actor: input.ackedBy?.trim() || 'agent',
+      nodeId: updated.nodeId,
+      message: `Acknowledged command "${updated.type}"${input.note?.trim() ? `: ${input.note.trim()}` : ''}`,
+      metadata: { commandId: updated.id },
+    });
+    return updated;
+  }
+
+  public createGroup(
+    projectId: string,
+    input: {
+      title: string;
+      nodeIds?: string[];
+      color?: string;
+      collapsed?: boolean;
+    }
+  ): NodeGroup {
+    const title = input.title?.trim();
+    if (!title) throw new Error('Group title is required');
+    return this.withStoreLock(() => {
+      const doc = this.read();
+      const project = this.findProjectOrThrow(doc, projectId);
+      const validIds = new Set(project.nodes.map((n) => n.id));
+      const memberIds = sanitizeStringList(input.nodeIds).filter((id) => validIds.has(id));
+      const group: NodeGroup = {
+        id: crypto.randomUUID(),
+        title,
+        nodeIds: memberIds,
+        collapsed: Boolean(input.collapsed),
+        color: input.color?.trim() || undefined,
+      };
+      project.groups = [...(project.groups || []), group];
+      for (const node of project.nodes) {
+        if (memberIds.includes(node.id)) {
+          if (node.groupId && node.groupId !== group.id) {
+            const old = project.groups.find((g) => g.id === node.groupId);
+            if (old) old.nodeIds = old.nodeIds.filter((id) => id !== node.id);
+          }
+          node.groupId = group.id;
+        }
+      }
+      project.updatedAt = Date.now();
+      this.write(doc);
+      this.recordActivity({
+        projectId,
+        type: 'group_changed',
+        actor: 'agent',
+        message: `Created group "${group.title}" (${group.nodeIds.length} node(s))`,
+        metadata: { groupId: group.id },
+      });
+      return group;
+    });
+  }
+
+  public updateGroup(
+    projectId: string,
+    groupId: string,
+    updates: {
+      title?: string;
+      nodeIds?: string[];
+      color?: string | null;
+      collapsed?: boolean;
+      x?: number;
+      y?: number;
+      width?: number;
+      height?: number;
+    }
+  ): NodeGroup {
+    return this.withStoreLock(() => {
+      const doc = this.read();
+      const project = this.findProjectOrThrow(doc, projectId);
+      const group = (project.groups || []).find((g) => g.id === groupId);
+      if (!group) throw new Error(`Group not found: ${groupId}`);
+
+      if (updates.title !== undefined) {
+        const title = updates.title.trim();
+        if (!title) throw new Error('Group title cannot be empty');
+        group.title = title;
+      }
+      if (updates.color !== undefined) {
+        group.color = updates.color === null ? undefined : updates.color.trim() || undefined;
+      }
+      if (updates.collapsed !== undefined) group.collapsed = Boolean(updates.collapsed);
+      if (updates.x !== undefined) group.x = Math.round(updates.x);
+      if (updates.y !== undefined) group.y = Math.round(updates.y);
+      if (updates.width !== undefined) group.width = Math.max(160, Math.round(updates.width));
+      if (updates.height !== undefined) group.height = Math.max(100, Math.round(updates.height));
+
+      if (updates.nodeIds !== undefined) {
+        const validIds = new Set(project.nodes.map((n) => n.id));
+        const nextIds = sanitizeStringList(updates.nodeIds).filter((id) => validIds.has(id));
+        const nextSet = new Set(nextIds);
+        for (const node of project.nodes) {
+          if (node.groupId === group.id && !nextSet.has(node.id)) {
+            node.groupId = undefined;
+          } else if (nextSet.has(node.id)) {
+            if (node.groupId && node.groupId !== group.id) {
+              const old = (project.groups || []).find((g) => g.id === node.groupId);
+              if (old) old.nodeIds = old.nodeIds.filter((id) => id !== node.id);
+            }
+            node.groupId = group.id;
+          }
+        }
+        group.nodeIds = nextIds;
+      }
+
+      project.updatedAt = Date.now();
+      this.write(doc);
+      this.recordActivity({
+        projectId,
+        type: 'group_changed',
+        actor: 'agent',
+        message: `Updated group "${group.title}"`,
+        metadata: { groupId: group.id },
+      });
+      return group;
+    });
+  }
+
+  public deleteGroup(projectId: string, groupId: string): { deleted: boolean; groupId: string } {
+    return this.withStoreLock(() => {
+      const doc = this.read();
+      const project = this.findProjectOrThrow(doc, projectId);
+      const groups = project.groups || [];
+      const idx = groups.findIndex((g) => g.id === groupId);
+      if (idx === -1) throw new Error(`Group not found: ${groupId}`);
+      const [removed] = groups.splice(idx, 1);
+      project.groups = groups;
+      for (const node of project.nodes) {
+        if (node.groupId === groupId) {
+          node.groupId = undefined;
+        }
+      }
+      project.updatedAt = Date.now();
+      this.write(doc);
+      this.recordActivity({
+        projectId,
+        type: 'group_changed',
+        actor: 'agent',
+        message: `Deleted group "${removed?.title || groupId}"`,
+        metadata: { groupId },
+      });
+      return { deleted: true, groupId };
     });
   }
 
@@ -1387,13 +2135,16 @@ export class CogniCraftStore {
           nodes: parsed.nodes,
           edges: parsed.edges,
           proposals: [],
+          groups: [],
+          autopilotState: 'running',
+          workspacePath: this.workspacePath,
         };
         doc.projects.push(project);
       }
 
       this.write(doc);
       return {
-        project: summarizeProject(project),
+        project: summarizeProject(project, this.workspacePath),
         importedNodes: parsed.nodes.length,
         importedEdges: parsed.edges.length,
       };

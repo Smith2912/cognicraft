@@ -1,3 +1,6 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import express from 'express';
 import cors from 'cors';
 import helmet from 'helmet';
@@ -18,15 +21,21 @@ import { addWorkspaceClient, broadcastWorkspaceUpdate, removeWorkspaceClient } f
 import { isLocalWorkspaceEnabled, workspaceStore } from './services/workspaceStore.js';
 import { isLocalSocket, verifyOpenClawToken } from './middleware/openclawAuth.js';
 
+const isServeUiEnabled = (): boolean =>
+  process.env.COGNICRAFT_SERVE_UI === 'true' || config.COGNICRAFT_SERVE_UI;
+
 export const createApp = (): express.Express => {
   const app = express();
+  const serveUi = isServeUiEnabled();
 
   // Security middleware
-  app.use(helmet());
+  app.use(serveUi ? helmet({ contentSecurityPolicy: false }) : helmet());
 
   // CORS configuration
   const allowedOrigins = new Set([
     config.FRONTEND_URL,
+    `http://localhost:${config.PORT}`,
+    `http://127.0.0.1:${config.PORT}`,
     'http://localhost:5173',
     'http://127.0.0.1:5173',
   ]);
@@ -110,6 +119,31 @@ export const createApp = (): express.Express => {
 
   // Local workspace JSON sync API (zero-DB shared store for T3 Code MCP)
   app.use('/api/v1/workspace', workspaceRoutes);
+
+  // Optional single-port static UI serving (`cognicraft up`)
+  if (serveUi) {
+    const currentDir = path.dirname(fileURLToPath(import.meta.url));
+    const distDir = path.resolve(
+      process.env.COGNICRAFT_DIST_DIR ||
+        config.COGNICRAFT_DIST_DIR ||
+        path.join(currentDir, '..', '..', 'dist')
+    );
+    if (fs.existsSync(distDir)) {
+      app.use(express.static(distDir));
+      app.get('*', (req, res, next) => {
+        if (req.path.startsWith('/api/') || req.path === '/health') {
+          next();
+          return;
+        }
+        const indexHtml = path.join(distDir, 'index.html');
+        if (fs.existsSync(indexHtml)) {
+          res.sendFile(indexHtml);
+          return;
+        }
+        next();
+      });
+    }
+  }
 
   // Error handling middleware
   app.use((err: any, _req: express.Request, res: express.Response, _next: express.NextFunction) => {

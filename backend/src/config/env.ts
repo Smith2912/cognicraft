@@ -42,6 +42,9 @@ export const config = {
 
   // Local Workspace Sync (zero-DB shared JSON store for T3 Code MCP)
   COGNICRAFT_STORE_PATH: process.env.COGNICRAFT_STORE_PATH || '',
+  COGNICRAFT_INDEX_DB: process.env.COGNICRAFT_INDEX_DB || '',
+  COGNICRAFT_SERVE_UI: process.env.COGNICRAFT_SERVE_UI === 'true',
+  COGNICRAFT_DIST_DIR: process.env.COGNICRAFT_DIST_DIR || '',
   COGNICRAFT_LOCAL_WORKSPACE:
     process.env.COGNICRAFT_LOCAL_WORKSPACE !== undefined
       ? process.env.COGNICRAFT_LOCAL_WORKSPACE === 'true'

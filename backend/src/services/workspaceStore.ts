@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { config } from '../config/env.js';
+import { withIndexDb } from './indexDb.js';
 import {
   DEFAULT_NODE_HEIGHT,
   DEFAULT_NODE_WIDTH,
@@ -11,6 +12,36 @@ import {
   autoLayoutNodes,
   recomputeEdgeHandles,
 } from './workspaceLayout.js';
+
+export type WorkspaceAutopilotState = 'running' | 'paused';
+
+export interface WorkspaceNodeGroup {
+  id: string;
+  title: string;
+  nodeIds: string[];
+  collapsed?: boolean;
+  color?: string;
+  x?: number;
+  y?: number;
+  width?: number;
+  height?: number;
+}
+
+export interface WorkspaceNodeDriftInfo {
+  status: 'clean' | 'drifted' | 'missing' | 'unknown';
+  checkedAt: number;
+  branch?: string;
+  changedFiles?: string[];
+  missingFiles?: string[];
+  summary?: string;
+}
+
+export interface WorkspaceRuntimeLocalDocument {
+  version: 1;
+  updatedAt: number;
+  claims: Record<string, Record<string, WorkspaceTaskClaim>>;
+  autopilotStates: Record<string, WorkspaceAutopilotState>;
+}
 
 export interface WorkspaceTaskClaim {
   agentId: string;
@@ -65,6 +96,9 @@ export interface WorkspaceNode {
   claim?: WorkspaceTaskClaim;
   acceptanceCriteria?: WorkspaceAcceptanceCriterion[];
   verification?: WorkspaceVerificationRecord;
+  linkedFiles?: string[];
+  groupId?: string;
+  drift?: WorkspaceNodeDriftInfo;
 }
 
 export interface WorkspaceEdge {
@@ -92,6 +126,9 @@ export interface WorkspaceProjectRecord {
   nodes: WorkspaceNode[];
   edges: WorkspaceEdge[];
   proposals?: WorkspacePlanProposal[];
+  groups?: WorkspaceNodeGroup[];
+  autopilotState?: WorkspaceAutopilotState;
+  workspacePath?: string;
 }
 
 export interface WorkspaceStoreDocument {
@@ -117,7 +154,10 @@ export interface WorkspaceProjectSummary {
   teamMembers?: WorkspaceTeamMember[];
   nodeCount: number;
   edgeCount: number;
+  groupCount: number;
   pendingProposalCount: number;
+  autopilotState: WorkspaceAutopilotState;
+  workspacePath?: string;
 }
 
 const LOCK_MAX_RETRIES = 80;
@@ -136,12 +176,122 @@ export const isLocalWorkspaceEnabled = (): boolean => {
   return config.COGNICRAFT_LOCAL_WORKSPACE;
 };
 
+let activeStorePathOverride: string | null = null;
+let lastContentHash = '';
+let activeWatchCallback: ((event: WorkspaceChangeEvent) => void) | null = null;
+let activeWatchCleanup: (() => void) | null = null;
+
+const REPO_GITIGNORE_ENTRIES = ['runtime.local.json', '*.lock', '*.tmp', 'cache/'];
+
+const isRepoLocalStorePath = (storePath: string): boolean =>
+  path.basename(storePath) === 'plan.json' && path.basename(path.dirname(storePath)) === '.cognicraft';
+
+const getRuntimeLocalPath = (storePath: string): string =>
+  path.join(path.dirname(storePath), 'runtime.local.json');
+
+const getRepoGitignorePath = (storePath: string): string =>
+  path.join(path.dirname(storePath), '.gitignore');
+
+const getWorkspaceRootFromStorePath = (storePath: string): string | undefined =>
+  isRepoLocalStorePath(storePath) ? path.dirname(path.dirname(storePath)) : undefined;
+
+const sortObjectKeys = (value: unknown): unknown => {
+  if (Array.isArray(value)) {
+    return value.map(sortObjectKeys);
+  }
+  if (value && typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const key of Object.keys(value as Record<string, unknown>).sort()) {
+      const val = (value as Record<string, unknown>)[key];
+      if (val !== undefined) {
+        out[key] = sortObjectKeys(val);
+      }
+    }
+    return out;
+  }
+  return value;
+};
+
+const stableStringify = (value: unknown): string => `${JSON.stringify(sortObjectKeys(value), null, 2)}\n`;
+
+const compareById = (a: { id: string }, b: { id: string }): number => a.id.localeCompare(b.id);
+
+const ensureRepoGitignore = (storePath: string): void => {
+  const gitignorePath = getRepoGitignorePath(storePath);
+  const existing = fs.existsSync(gitignorePath) ? fs.readFileSync(gitignorePath, 'utf8') : '';
+  const lines = existing
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  const seen = new Set(lines);
+  let changed = !fs.existsSync(gitignorePath);
+  for (const entry of REPO_GITIGNORE_ENTRIES) {
+    if (!seen.has(entry)) {
+      lines.push(entry);
+      changed = true;
+    }
+  }
+  if (changed) {
+    fs.writeFileSync(gitignorePath, `${lines.join('\n')}\n`, 'utf8');
+  }
+};
+
+const atomicWriteText = (filePath: string, content: string): void => {
+  const dir = path.dirname(filePath);
+  fs.mkdirSync(dir, { recursive: true });
+  const tmpPath = `${filePath}.${process.pid}.${crypto.randomUUID()}.tmp`;
+  try {
+    fs.writeFileSync(tmpPath, content, 'utf8');
+    fs.renameSync(tmpPath, filePath);
+  } catch (error) {
+    if (fs.existsSync(tmpPath)) {
+      try {
+        fs.unlinkSync(tmpPath);
+      } catch {
+        // ignore cleanup failure
+      }
+    }
+    throw error;
+  }
+};
+
+const readRuntimeLocal = (storePath: string): WorkspaceRuntimeLocalDocument => {
+  const runtimePath = getRuntimeLocalPath(storePath);
+  if (!fs.existsSync(runtimePath)) {
+    return { version: 1, updatedAt: Date.now(), claims: {}, autopilotStates: {} };
+  }
+  try {
+    const raw = fs.readFileSync(runtimePath, 'utf8');
+    if (!raw.trim()) return { version: 1, updatedAt: Date.now(), claims: {}, autopilotStates: {} };
+    const parsed = JSON.parse(raw) as Partial<WorkspaceRuntimeLocalDocument>;
+    return {
+      version: 1,
+      updatedAt: typeof parsed.updatedAt === 'number' ? parsed.updatedAt : Date.now(),
+      claims: parsed.claims && typeof parsed.claims === 'object' ? parsed.claims : {},
+      autopilotStates:
+        parsed.autopilotStates && typeof parsed.autopilotStates === 'object'
+          ? parsed.autopilotStates
+          : {},
+    };
+  } catch {
+    return { version: 1, updatedAt: Date.now(), claims: {}, autopilotStates: {} };
+  }
+};
+
 export const getStorePath = (): string => {
+  if (activeStorePathOverride) {
+    return activeStorePathOverride;
+  }
   const override = process.env.COGNICRAFT_STORE_PATH || config.COGNICRAFT_STORE_PATH;
   if (override && override.trim().length > 0) {
     return path.resolve(override.trim());
   }
   return path.join(os.homedir(), '.cognicraft', 'store.json');
+};
+
+export const resetActiveStorePathOverride = (): void => {
+  activeStorePathOverride = null;
+  lastContentHash = '';
 };
 
 const emptyDocument = (): WorkspaceStoreDocument => ({
@@ -153,7 +303,7 @@ const emptyDocument = (): WorkspaceStoreDocument => ({
 const sha256 = (content: string): string =>
   crypto.createHash('sha256').update(content, 'utf8').digest('hex');
 
-const summarize = (project: WorkspaceProjectRecord): WorkspaceProjectSummary => ({
+const summarize = (project: WorkspaceProjectRecord, workspacePath?: string): WorkspaceProjectSummary => ({
   id: project.id,
   name: project.name,
   ownerUsername: project.ownerUsername,
@@ -164,7 +314,10 @@ const summarize = (project: WorkspaceProjectRecord): WorkspaceProjectSummary => 
   teamMembers: project.teamMembers,
   nodeCount: project.nodes.length,
   edgeCount: project.edges.length,
+  groupCount: (project.groups || []).length,
   pendingProposalCount: (project.proposals || []).filter((p) => p.status === 'pending').length,
+  autopilotState: project.autopilotState === 'paused' ? 'paused' : 'running',
+  workspacePath: workspacePath || project.workspacePath,
 });
 
 const isSafeHttpUrl = (value?: string | null): boolean => {
@@ -255,61 +408,145 @@ const withStoreLock = <T>(fn: () => T): T => {
   }
 };
 
-let lastContentHash = '';
-
-const readRaw = (): { raw: string; doc: WorkspaceStoreDocument } => {
+const readRaw = (): { raw: string; combinedHash: string; doc: WorkspaceStoreDocument } => {
   const storePath = getStorePath();
+  const repoLocal = isRepoLocalStorePath(storePath);
+  const workspacePath = getWorkspaceRootFromStorePath(storePath);
+  const runtimeRaw =
+    repoLocal && fs.existsSync(getRuntimeLocalPath(storePath))
+      ? fs.readFileSync(getRuntimeLocalPath(storePath), 'utf8')
+      : '';
   if (!fs.existsSync(storePath)) {
-    return { raw: '', doc: emptyDocument() };
+    return { raw: '', combinedHash: sha256(runtimeRaw), doc: emptyDocument() };
   }
   const raw = fs.readFileSync(storePath, 'utf8');
+  const combinedHash = sha256(`${raw}\0${runtimeRaw}`);
   if (!raw.trim()) {
-    return { raw: '', doc: emptyDocument() };
+    return { raw: '', combinedHash, doc: emptyDocument() };
   }
   try {
     const parsed = JSON.parse(raw) as Partial<WorkspaceStoreDocument>;
     if (!parsed || !Array.isArray(parsed.projects)) {
-      return { raw, doc: emptyDocument() };
+      return { raw, combinedHash, doc: emptyDocument() };
     }
+    const runtime = repoLocal ? readRuntimeLocal(storePath) : null;
     return {
       raw,
+      combinedHash,
       doc: {
         version: 1,
         updatedAt: typeof parsed.updatedAt === 'number' ? parsed.updatedAt : Date.now(),
-        projects: parsed.projects.map((p) => ({
-          ...p,
-          nodes: Array.isArray(p.nodes) ? p.nodes : [],
-          edges: Array.isArray(p.edges) ? p.edges : [],
-          proposals: Array.isArray(p.proposals) ? p.proposals : [],
-        })),
+        projects: parsed.projects.map((p) => {
+          const projectClaims = runtime?.claims?.[p.id];
+          const runtimeAutopilot = runtime?.autopilotStates?.[p.id];
+          const nodes = (Array.isArray(p.nodes) ? p.nodes : []).map((node) => {
+            const localClaim = projectClaims?.[node.id];
+            if (localClaim) {
+              return { ...node, claim: localClaim };
+            }
+            return node;
+          });
+          return {
+            ...p,
+            nodes,
+            edges: Array.isArray(p.edges) ? p.edges : [],
+            proposals: Array.isArray(p.proposals) ? p.proposals : [],
+            groups: Array.isArray(p.groups) ? p.groups : [],
+            autopilotState:
+              runtimeAutopilot === 'paused' || runtimeAutopilot === 'running'
+                ? runtimeAutopilot
+                : p.autopilotState === 'paused'
+                ? 'paused'
+                : 'running',
+            workspacePath: workspacePath || p.workspacePath,
+          };
+        }),
       },
     };
   } catch {
-    return { raw, doc: emptyDocument() };
+    return { raw, combinedHash, doc: emptyDocument() };
   }
 };
 
 const writeDoc = (doc: WorkspaceStoreDocument): WorkspaceStoreDocument => {
   const storePath = getStorePath();
-  const dir = path.dirname(storePath);
-  fs.mkdirSync(dir, { recursive: true });
-  doc.updatedAt = Date.now();
-  const serialized = JSON.stringify(doc, null, 2);
-  lastContentHash = sha256(serialized);
-  const tmpPath = `${storePath}.${process.pid}.${crypto.randomUUID()}.tmp`;
-  try {
-    fs.writeFileSync(tmpPath, serialized, 'utf8');
-    fs.renameSync(tmpPath, storePath);
-  } catch (error) {
-    if (fs.existsSync(tmpPath)) {
-      try {
-        fs.unlinkSync(tmpPath);
-      } catch {
-        // ignore cleanup failure
-      }
+  const repoLocal = isRepoLocalStorePath(storePath);
+  const workspacePath = getWorkspaceRootFromStorePath(storePath);
+  const now = Date.now();
+  doc.updatedAt = now;
+
+  if (repoLocal) {
+    ensureRepoGitignore(storePath);
+    const runtimeDoc: WorkspaceRuntimeLocalDocument = {
+      version: 1,
+      updatedAt: now,
+      claims: {},
+      autopilotStates: {},
+    };
+
+    const cleanProjects = doc.projects
+      .slice()
+      .sort(compareById)
+      .map((project) => {
+        const projectClaims: Record<string, WorkspaceTaskClaim> = {};
+        const cleanNodes = project.nodes
+          .slice()
+          .sort(compareById)
+          .map((node) => {
+            if (node.claim) {
+              projectClaims[node.id] = node.claim;
+            }
+            const { claim: _ignoredClaim, ...cleanNode } = node;
+            return cleanNode as WorkspaceNode;
+          });
+        if (Object.keys(projectClaims).length > 0) {
+          runtimeDoc.claims[project.id] = projectClaims;
+        }
+        runtimeDoc.autopilotStates[project.id] =
+          project.autopilotState === 'paused' ? 'paused' : 'running';
+
+        const { autopilotState: _ignoredAp, workspacePath: _ignoredWp, ...cleanProject } = project;
+        return {
+          ...cleanProject,
+          nodes: cleanNodes,
+          edges: project.edges.slice().sort(compareById),
+          groups: (project.groups || []).slice().sort(compareById),
+          proposals: (project.proposals || []).slice().sort(compareById),
+        };
+      });
+
+    const planSerialized = stableStringify({ version: 1, updatedAt: now, projects: cleanProjects });
+    const runtimeSerialized = stableStringify(runtimeDoc);
+    lastContentHash = sha256(`${planSerialized}\0${runtimeSerialized}`);
+    atomicWriteText(storePath, planSerialized);
+    atomicWriteText(getRuntimeLocalPath(storePath), runtimeSerialized);
+
+    if (workspacePath) {
+      withIndexDb((db) => {
+        db.registerWorkspace({
+          workspacePath,
+          storePath,
+          name: doc.projects[0]?.name || path.basename(workspacePath),
+          lastOpenedAt: now,
+        });
+      });
     }
-    throw error;
+    return doc;
   }
+
+  const serialized = stableStringify({
+    version: 1,
+    updatedAt: now,
+    projects: doc.projects.slice().sort(compareById).map((project) => ({
+      ...project,
+      nodes: project.nodes.slice().sort(compareById),
+      edges: project.edges.slice().sort(compareById),
+      groups: (project.groups || []).slice().sort(compareById),
+      proposals: (project.proposals || []).slice().sort(compareById),
+    })),
+  });
+  lastContentHash = sha256(`${serialized}\0`);
+  atomicWriteText(storePath, serialized);
   return doc;
 };
 
@@ -350,6 +587,10 @@ const applyProposalOperations = (
         claim: op.claim,
         acceptanceCriteria: normalizeCriteria(op.acceptanceCriteria),
         verification: op.verification,
+        linkedFiles: Array.isArray(op.linkedFiles)
+          ? op.linkedFiles.filter((f: unknown) => typeof f === 'string' && f.trim())
+          : undefined,
+        groupId: typeof op.groupId === 'string' && op.groupId.trim() ? op.groupId.trim() : undefined,
       };
       project.nodes.push(node);
       if (typeof op.ref === 'string' && op.ref.trim()) {
@@ -382,6 +623,13 @@ const applyProposalOperations = (
       }
       if (op.verification !== undefined) {
         node.verification = op.verification === null ? undefined : op.verification;
+      }
+      if (Array.isArray(op.linkedFiles)) {
+        node.linkedFiles = op.linkedFiles.filter((f: unknown) => typeof f === 'string' && f.trim());
+      }
+      if (op.groupId !== undefined) {
+        node.groupId =
+          op.groupId === null ? undefined : typeof op.groupId === 'string' && op.groupId.trim() ? op.groupId.trim() : undefined;
       }
     } else if (op.type === 'DELETE_NODE') {
       const targetId = resolveRef(op.nodeId, op.targetRef);
@@ -455,8 +703,134 @@ const applyProposalOperations = (
   }
 };
 
+const isClaimActive = (claim?: WorkspaceTaskClaim, now = Date.now()): boolean =>
+  Boolean(claim && (!claim.expiresAt || claim.expiresAt > now));
+
+const computeWaves = (nodes: WorkspaceNode[], edges: WorkspaceEdge[]) => {
+  if (nodes.length === 0) return { waves: [], currentWave: 0 };
+  const nodeIds = new Set(nodes.map((n) => n.id));
+  const incomingCount = new Map<string, number>();
+  const outgoing = new Map<string, string[]>();
+  const depth = new Map<string, number>();
+
+  for (const node of nodes) {
+    incomingCount.set(node.id, 0);
+    outgoing.set(node.id, []);
+    depth.set(node.id, 0);
+  }
+  for (const edge of edges) {
+    if (!nodeIds.has(edge.sourceId) || !nodeIds.has(edge.targetId) || edge.sourceId === edge.targetId) {
+      continue;
+    }
+    const out = outgoing.get(edge.sourceId);
+    if (out) out.push(edge.targetId);
+    incomingCount.set(edge.targetId, (incomingCount.get(edge.targetId) ?? 0) + 1);
+  }
+  const queue: string[] = [];
+  for (const [id, count] of incomingCount.entries()) {
+    if (count === 0) queue.push(id);
+  }
+  const visited = new Set<string>();
+  let head = 0;
+  while (head < queue.length) {
+    const id = queue[head];
+    head += 1;
+    if (!id) continue;
+    visited.add(id);
+    const currentDepth = depth.get(id) ?? 0;
+    for (const next of outgoing.get(id) ?? []) {
+      if (currentDepth + 1 > (depth.get(next) ?? 0)) {
+        depth.set(next, currentDepth + 1);
+      }
+      const nextCount = (incomingCount.get(next) ?? 1) - 1;
+      incomingCount.set(next, nextCount);
+      if (nextCount === 0) queue.push(next);
+    }
+  }
+  if (visited.size < nodes.length) {
+    const maxAssigned = Math.max(0, ...Array.from(visited).map((id) => depth.get(id) ?? 0));
+    const fallbackWave = visited.size > 0 ? maxAssigned + 1 : 0;
+    for (const node of nodes) {
+      if (!visited.has(node.id)) depth.set(node.id, fallbackWave);
+    }
+  }
+  const buckets = new Map<number, WorkspaceNode[]>();
+  for (const node of nodes) {
+    const idx = depth.get(node.id) ?? 0;
+    const list = buckets.get(idx) ?? [];
+    list.push(node);
+    buckets.set(idx, list);
+  }
+  const waves = Array.from(buckets.keys())
+    .sort((a, b) => a - b)
+    .map((key, idx) => {
+      const bucket = (buckets.get(key) ?? []).slice().sort((a, b) => a.title.localeCompare(b.title));
+      let todo = 0;
+      let inProgress = 0;
+      let done = 0;
+      let blocked = 0;
+      for (const n of bucket) {
+        if (n.status === 'In Progress') inProgress += 1;
+        else if (n.status === 'Done') done += 1;
+        else if (n.status === 'Blocked') blocked += 1;
+        else todo += 1;
+      }
+      return {
+        wave: idx + 1,
+        total: bucket.length,
+        done,
+        inProgress,
+        blocked,
+        todo,
+        nodeIds: bucket.map((n) => n.id),
+        nodes: bucket.map((n) => ({
+          id: n.id,
+          title: n.title,
+          status: n.status,
+          claim: n.claim,
+          groupId: n.groupId,
+          verificationStatus: n.verification?.status,
+        })),
+      };
+    });
+  const activeWave = waves.find((w) => w.done < w.total);
+  const currentWave = activeWave ? activeWave.wave : waves[waves.length - 1]?.wave ?? 0;
+  return { waves, currentWave };
+};
+
 export const workspaceStore = {
   getStorePath,
+  resetActiveStorePathOverride,
+
+  setActiveStorePath(nextStorePath: string): { storePath: string; updatedAt: number; projectCount: number } {
+    const resolved = path.resolve(nextStorePath.trim());
+    activeStorePathOverride = resolved;
+    lastContentHash = '';
+    if (activeWatchCleanup) {
+      activeWatchCleanup();
+      activeWatchCleanup = null;
+    }
+    if (activeWatchCallback) {
+      activeWatchCleanup = workspaceStore.startWatching(activeWatchCallback);
+    }
+    const { doc } = readRaw();
+    const workspaceRoot = getWorkspaceRootFromStorePath(resolved);
+    if (workspaceRoot && doc.projects.length > 0) {
+      withIndexDb((db) => {
+        db.registerWorkspace({
+          workspacePath: workspaceRoot,
+          storePath: resolved,
+          name: doc.projects[0]?.name || path.basename(workspaceRoot),
+          lastOpenedAt: Date.now(),
+        });
+      });
+    }
+    return {
+      storePath: resolved,
+      updatedAt: doc.updatedAt,
+      projectCount: doc.projects.length,
+    };
+  },
 
   readStore(): WorkspaceStoreDocument {
     return readRaw().doc;
@@ -464,10 +838,12 @@ export const workspaceStore = {
 
   listProjects(): { storePath: string; updatedAt: number; projects: WorkspaceProjectSummary[] } {
     const { doc } = readRaw();
+    const storePath = getStorePath();
+    const workspacePath = getWorkspaceRootFromStorePath(storePath);
     return {
-      storePath: getStorePath(),
+      storePath,
       updatedAt: doc.updatedAt,
-      projects: doc.projects.map(summarize),
+      projects: doc.projects.map((p) => summarize(p, workspacePath)),
     };
   },
 
@@ -522,10 +898,13 @@ export const workspaceStore = {
         nodes: Array.isArray(input.nodes) ? input.nodes : [],
         edges: Array.isArray(input.edges) ? input.edges : [],
         proposals: [],
+        groups: [],
+        autopilotState: 'running',
+        workspacePath: getWorkspaceRootFromStorePath(getStorePath()),
       };
       doc.projects.push(record);
       writeDoc(doc);
-      return { project: summarize(record), updatedAt: doc.updatedAt };
+      return { project: summarize(record, record.workspacePath), updatedAt: doc.updatedAt };
     });
   },
 
@@ -592,7 +971,8 @@ export const workspaceStore = {
   saveCanvas(
     projectId: string,
     nodes: WorkspaceNode[],
-    edges: WorkspaceEdge[]
+    edges: WorkspaceEdge[],
+    groups?: WorkspaceNodeGroup[]
   ): { project: WorkspaceProjectSummary; updatedAt: number } | null {
     return withStoreLock(() => {
       const { doc } = readRaw();
@@ -601,10 +981,98 @@ export const workspaceStore = {
 
       project.nodes = Array.isArray(nodes) ? nodes : [];
       project.edges = Array.isArray(edges) ? edges : [];
+      if (Array.isArray(groups)) {
+        project.groups = groups;
+      }
       project.updatedAt = Date.now();
       writeDoc(doc);
-      return { project: summarize(project), updatedAt: doc.updatedAt };
+      return { project: summarize(project, getWorkspaceRootFromStorePath(getStorePath())), updatedAt: doc.updatedAt };
     });
+  },
+
+  setAutopilotState(
+    projectId: string,
+    state: WorkspaceAutopilotState,
+    actor = 'ui',
+    reason?: string
+  ): { projectId: string; autopilotState: WorkspaceAutopilotState; updatedAt: number } | null {
+    return withStoreLock(() => {
+      const { doc } = readRaw();
+      const project = doc.projects.find((p) => p.id === projectId);
+      if (!project) return null;
+      const nextState: WorkspaceAutopilotState = state === 'paused' ? 'paused' : 'running';
+      project.autopilotState = nextState;
+      project.updatedAt = Date.now();
+      writeDoc(doc);
+      withIndexDb((db) => {
+        db.logActivity({
+          projectId,
+          type: 'autopilot_changed',
+          actor,
+          message: `Autopilot set to ${nextState}${reason?.trim() ? `: ${reason.trim()}` : ''}`,
+          metadata: { autopilotState: nextState },
+        });
+      });
+      return { projectId, autopilotState: nextState, updatedAt: project.updatedAt };
+    });
+  },
+
+  getMissionState(
+    projectId: string,
+    options: { activityLimit?: number; commandStatus?: 'pending' | 'acked' | 'all' } = {}
+  ) {
+    const project = this.getProject(projectId);
+    if (!project) return null;
+    const now = Date.now();
+    const { waves, currentWave } = computeWaves(project.nodes, project.edges);
+    const nodeById = new Map(project.nodes.map((n) => [n.id, n]));
+    const ready: WorkspaceNode[] = [];
+    const expiredClaims: WorkspaceNode[] = [];
+
+    for (const node of project.nodes) {
+      const hasClaim = Boolean(node.claim);
+      const active = isClaimActive(node.claim, now);
+      if (hasClaim && active) continue;
+      if (hasClaim && !active && node.status !== 'Done') expiredClaims.push(node);
+      if (node.status === 'To Do') {
+        const incoming = project.edges.filter((e) => e.targetId === node.id);
+        const depsDone = incoming.every((e) => {
+          const up = nodeById.get(e.sourceId);
+          return !up || up.status === 'Done';
+        });
+        if (depsDone) ready.push(node);
+      }
+    }
+
+    const activeClaims = project.nodes
+      .filter((n) => isClaimActive(n.claim, now))
+      .map((n) => ({ nodeId: n.id, title: n.title, claim: n.claim! }));
+    const pendingProposals = (project.proposals || []).filter((p) => p.status === 'pending');
+    const { recentActivity, commands } = withIndexDb((db) => ({
+      recentActivity: db.listActivity(projectId, { limit: options.activityLimit ?? 40 }),
+      commands: db.pollCommands(projectId, { status: options.commandStatus ?? 'pending', limit: 50 }),
+    }));
+
+    return {
+      project: summarize(project, getWorkspaceRootFromStorePath(getStorePath())),
+      autopilotState: project.autopilotState === 'paused' ? 'paused' : 'running',
+      waves,
+      currentWave,
+      readySummary: {
+        ready,
+        claimed: project.nodes.filter((n) => isClaimActive(n.claim, now)),
+        expiredClaims,
+        inProgress: project.nodes.filter((n) => n.status === 'In Progress'),
+        blocked: project.nodes.filter((n) => n.status === 'Blocked'),
+        doneCount: project.nodes.filter((n) => n.status === 'Done').length,
+        totalCount: project.nodes.length,
+      },
+      activeClaims,
+      pendingProposals,
+      groups: project.groups || [],
+      recentActivity,
+      commands,
+    };
   },
 
   listProposals(projectId: string): WorkspacePlanProposal[] | null {
@@ -659,29 +1127,28 @@ export const workspaceStore = {
   },
 
   startWatching(onChange: (event: WorkspaceChangeEvent) => void): () => void {
+    activeWatchCallback = onChange;
     const storePath = getStorePath();
     const dir = path.dirname(storePath);
     const targetFile = path.basename(storePath);
+    const runtimeFile = isRepoLocalStorePath(storePath) ? path.basename(getRuntimeLocalPath(storePath)) : null;
     fs.mkdirSync(dir, { recursive: true });
 
-    const initialRaw = fs.existsSync(storePath) ? fs.readFileSync(storePath, 'utf8') : '';
-    if (initialRaw) {
-      lastContentHash = sha256(initialRaw);
-    }
+    lastContentHash = readRaw().combinedHash;
 
     let timer: NodeJS.Timeout | null = null;
     const watcher = fs.watch(dir, (_eventType, filename) => {
-      if (filename && filename.toString() !== targetFile) return;
+      const name = filename ? filename.toString() : '';
+      if (name && name !== targetFile && name !== runtimeFile) return;
       if (timer) clearTimeout(timer);
       timer = setTimeout(() => {
         timer = null;
         try {
           if (!fs.existsSync(storePath)) return;
-          const { raw, doc } = readRaw();
+          const { raw, combinedHash, doc } = readRaw();
           if (!raw.trim()) return;
-          const hash = sha256(raw);
-          if (hash === lastContentHash) return;
-          lastContentHash = hash;
+          if (combinedHash === lastContentHash) return;
+          lastContentHash = combinedHash;
           onChange({
             updatedAt: doc.updatedAt,
             projectIds: doc.projects.map((p) => p.id),
@@ -692,9 +1159,14 @@ export const workspaceStore = {
       }, 150);
     });
 
-    return () => {
+    const cleanup = () => {
       if (timer) clearTimeout(timer);
       watcher.close();
+      if (activeWatchCleanup === cleanup) {
+        activeWatchCleanup = null;
+      }
     };
+    activeWatchCleanup = cleanup;
+    return cleanup;
   },
 };

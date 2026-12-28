@@ -14,16 +14,18 @@ const parseToolJson = (result: any) => {
 describe('cognicraft-mcp server', () => {
   let tmpDir: string;
   let storePath: string;
+  let indexDbPath: string;
   let client: Client;
   let serverClose: () => Promise<void>;
 
   beforeEach(async () => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cognicraft-mcp-test-'));
     storePath = path.join(tmpDir, 'store.json');
+    indexDbPath = path.join(tmpDir, 'index.db');
 
-    const mcpServer = createCogniCraftMcpServer({ defaultStorePath: storePath });
+    const mcpServer = createCogniCraftMcpServer({ defaultStorePath: storePath, indexDbPath });
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
-    client = new Client({ name: 'test-client', version: '1.1.0' });
+    client = new Client({ name: 'test-client', version: '2.0.0' });
 
     await Promise.all([mcpServer.connect(serverTransport), client.connect(clientTransport)]);
     serverClose = async () => {
@@ -37,35 +39,42 @@ describe('cognicraft-mcp server', () => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  it('exposes all 26 tools and 4 resources/templates', async () => {
+  it('exposes all 33 tools and 5 resources/templates', async () => {
     const toolsResult = await client.listTools();
     const names = toolsResult.tools.map((t) => t.name).sort();
-    expect(names).toHaveLength(26);
+    expect(names).toHaveLength(33);
     expect(names).toEqual(
       [
+        'ack_command',
         'auto_layout',
         'bulk_apply',
         'claim_task',
         'complete_task',
         'create_edge',
+        'create_group',
         'create_node',
         'create_project',
         'create_subtasks',
         'delete_edge',
+        'delete_group',
         'delete_node',
         'delete_project',
         'export_markdown_spec',
         'get_canvas',
+        'get_mission_state',
         'get_node',
         'get_project',
         'get_ready_tasks',
         'import_markdown_spec',
         'list_projects',
         'list_proposals',
+        'log_activity',
+        'poll_commands',
         'propose_plan',
         'release_task',
         'review_proposal',
         'search_nodes',
+        'update_group',
         'update_node',
         'update_project',
         'verify_node',
@@ -80,6 +89,7 @@ describe('cognicraft-mcp server', () => {
     expect(templates).toContain('cognicraft://project/{projectId}/canvas');
     expect(templates).toContain('cognicraft://project/{projectId}/spec.md');
     expect(templates).toContain('cognicraft://project/{projectId}/proposals');
+    expect(templates).toContain('cognicraft://project/{projectId}/mission');
   });
 
   it('supports full project lifecycle, ref-linked bulk_apply, ready tasks, search, subtasks, and cascades', async () => {
@@ -525,6 +535,209 @@ describe('cognicraft-mcp server', () => {
       })
     );
     expect(localProj.name).toBe('Repo Local Plan');
-    expect(fs.existsSync(path.join(repoDir, '.cognicraft', 'plan.json'))).toBe(true);
+    const planPath = path.join(repoDir, '.cognicraft', 'plan.json');
+    const gitignorePath = path.join(repoDir, '.cognicraft', '.gitignore');
+    const runtimePath = path.join(repoDir, '.cognicraft', 'runtime.local.json');
+    expect(fs.existsSync(planPath)).toBe(true);
+    expect(fs.existsSync(gitignorePath)).toBe(true);
+    expect(fs.existsSync(runtimePath)).toBe(true);
+    expect(fs.readFileSync(gitignorePath, 'utf8')).toContain('runtime.local.json');
+    expect(fs.readFileSync(planPath, 'utf8').endsWith('\n')).toBe(true);
+
+    const node = parseToolJson(
+      await client.callTool({
+        name: 'create_node',
+        arguments: {
+          projectId: localProj.id,
+          title: 'Hybrid Node',
+          linkedFiles: ['src/app.ts'],
+          workspacePath: repoDir,
+        },
+      })
+    );
+    const claimed = parseToolJson(
+      await client.callTool({
+        name: 'claim_task',
+        arguments: {
+          projectId: localProj.id,
+          nodeId: node.id,
+          agentId: 'hybrid-worker',
+          workspacePath: repoDir,
+        },
+      })
+    );
+    expect(claimed.claimed).toBe(true);
+
+    // Ephemeral claim must live in runtime.local.json, never inside git-tracked plan.json
+    const planJsonRaw = fs.readFileSync(planPath, 'utf8');
+    const planJson = JSON.parse(planJsonRaw);
+    expect(planJson.projects[0].nodes[0].claim).toBeUndefined();
+    expect(planJson.projects[0].nodes[0].linkedFiles).toEqual(['src/app.ts']);
+    const runtimeJson = JSON.parse(fs.readFileSync(runtimePath, 'utf8'));
+    expect(runtimeJson.claims[localProj.id][node.id].agentId).toBe('hybrid-worker');
+
+    // Merged get_canvas still returns the active claim
+    const mergedCanvas = parseToolJson(
+      await client.callTool({
+        name: 'get_canvas',
+        arguments: { projectId: localProj.id, workspacePath: repoDir },
+      })
+    );
+    expect(mergedCanvas.nodes[0].claim.agentId).toBe('hybrid-worker');
+
+    // Pause autopilot inside runtime.local.json and confirm claim_task refuses new claims
+    runtimeJson.autopilotStates[localProj.id] = 'paused';
+    fs.writeFileSync(runtimePath, JSON.stringify(runtimeJson, null, 2), 'utf8');
+    const secondNode = parseToolJson(
+      await client.callTool({
+        name: 'create_node',
+        arguments: { projectId: localProj.id, title: 'Blocked By Pause', workspacePath: repoDir },
+      })
+    );
+    const pausedClaim = parseToolJson(
+      await client.callTool({
+        name: 'claim_task',
+        arguments: {
+          projectId: localProj.id,
+          nodeId: secondNode.id,
+          agentId: 'other-worker',
+          workspacePath: repoDir,
+        },
+      })
+    );
+    expect(pausedClaim.claimed).toBe(false);
+    expect(pausedClaim.reason).toBe('autopilot_paused');
+  });
+
+  it('supports Mission Control waves, SQLite activity/commands, mission resource, and group CRUD', async () => {
+    const { CogniCraftIndexDb } = await import('../src/indexDb.js');
+    const project = parseToolJson(
+      await client.callTool({
+        name: 'create_project',
+        arguments: { name: 'V2 Mission Demo' },
+      })
+    );
+
+    const bulk = parseToolJson(
+      await client.callTool({
+        name: 'bulk_apply',
+        arguments: {
+          projectId: project.id,
+          autoLayout: true,
+          operations: [
+            { type: 'CREATE_NODE', ref: 'a', title: 'Wave 1 Spec', status: 'Done' },
+            { type: 'CREATE_NODE', ref: 'b', title: 'Wave 2 API', status: 'To Do' },
+            { type: 'CREATE_NODE', ref: 'c', title: 'Wave 3 UI', status: 'To Do' },
+            { type: 'CREATE_EDGE', sourceRef: 'a', targetRef: 'b' },
+            { type: 'CREATE_EDGE', sourceRef: 'b', targetRef: 'c' },
+          ],
+        },
+      })
+    );
+
+    // Group CRUD
+    const group = parseToolJson(
+      await client.callTool({
+        name: 'create_group',
+        arguments: {
+          projectId: project.id,
+          title: 'Backend Core',
+          nodeIds: [bulk.refMap.a, bulk.refMap.b],
+          color: '#3B82F6',
+        },
+      })
+    );
+    expect(group.nodeIds).toHaveLength(2);
+
+    const updatedGroup = parseToolJson(
+      await client.callTool({
+        name: 'update_group',
+        arguments: {
+          projectId: project.id,
+          groupId: group.id,
+          title: 'API Epic',
+          collapsed: true,
+        },
+      })
+    );
+    expect(updatedGroup.title).toBe('API Epic');
+    expect(updatedGroup.collapsed).toBe(true);
+
+    // Log custom activity & enqueue UI command directly into SQLite
+    const logged = parseToolJson(
+      await client.callTool({
+        name: 'log_activity',
+        arguments: {
+          projectId: project.id,
+          actor: 'codex-1',
+          type: 'custom',
+          message: 'Ran integration check',
+          nodeId: bulk.refMap.b,
+        },
+      })
+    );
+    expect(logged.id).toBeTruthy();
+
+    const db = new CogniCraftIndexDb(indexDbPath);
+    const cmd = db.enqueueCommand({
+      projectId: project.id,
+      type: 'dispatch_node',
+      nodeId: bulk.refMap.b,
+      issuedBy: 'human',
+    });
+    db.close();
+
+    const polled = parseToolJson(
+      await client.callTool({
+        name: 'poll_commands',
+        arguments: { projectId: project.id },
+      })
+    );
+    expect(polled.total).toBe(1);
+    expect(polled.commands[0].id).toBe(cmd.id);
+
+    const acked = parseToolJson(
+      await client.callTool({
+        name: 'ack_command',
+        arguments: {
+          projectId: project.id,
+          commandId: cmd.id,
+          ackedBy: 'codex-1',
+          note: 'Picked up',
+        },
+      })
+    );
+    expect(acked.status).toBe('acked');
+
+    const mission = parseToolJson(
+      await client.callTool({
+        name: 'get_mission_state',
+        arguments: { projectId: project.id, commandStatus: 'all' },
+      })
+    );
+    expect(mission.waves).toHaveLength(3);
+    expect(mission.currentWave).toBe(2);
+    expect(mission.groups).toHaveLength(1);
+    expect(mission.recentActivity.length).toBeGreaterThanOrEqual(4);
+    expect(mission.commands[0].status).toBe('acked');
+
+    // Read mission MCP resource
+    const missionRes = await client.readResource({
+      uri: `cognicraft://project/${project.id}/mission`,
+    });
+    expect(JSON.parse((missionRes.contents[0] as any).text).currentWave).toBe(2);
+
+    const deletedGroup = parseToolJson(
+      await client.callTool({
+        name: 'delete_group',
+        arguments: { projectId: project.id, groupId: group.id },
+      })
+    );
+    expect(deletedGroup.deleted).toBe(true);
+    const afterCanvas = parseToolJson(
+      await client.callTool({ name: 'get_canvas', arguments: { projectId: project.id } })
+    );
+    expect(afterCanvas.groups).toHaveLength(0);
+    expect(afterCanvas.nodes.every((n: any) => !n.groupId)).toBe(true);
   });
 });

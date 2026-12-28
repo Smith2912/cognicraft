@@ -50,6 +50,70 @@ export interface PlanProposal {
   operations: Array<Record<string, any>>;
 }
 
+export type AutopilotState = 'running' | 'paused';
+
+export interface NodeGroup {
+  id: string;
+  title: string;
+  nodeIds: string[];
+  collapsed?: boolean;
+  color?: string;
+  x?: number;
+  y?: number;
+  width?: number;
+  height?: number;
+}
+
+export interface NodeDriftInfo {
+  status: 'clean' | 'drifted' | 'missing' | 'unknown';
+  checkedAt: number;
+  branch?: string;
+  changedFiles?: string[];
+  missingFiles?: string[];
+  summary?: string;
+}
+
+export interface ActivityEvent {
+  id: string;
+  projectId: string;
+  type: string;
+  actor: string;
+  message: string;
+  nodeId?: string;
+  metadata?: Record<string, any>;
+  createdAt: number;
+}
+
+export type UiCommandType =
+  | 'pause_autopilot'
+  | 'resume_autopilot'
+  | 'retry_node'
+  | 'dispatch_node'
+  | 'release_claim'
+  | 'custom';
+
+export interface UiCommand {
+  id: string;
+  projectId: string;
+  type: UiCommandType | string;
+  nodeId?: string;
+  payload?: Record<string, any>;
+  issuedBy: string;
+  status: 'pending' | 'acked';
+  createdAt: number;
+  ackedAt?: number;
+  ackedBy?: string;
+  note?: string;
+}
+
+export interface WorkspaceRegistration {
+  id: string;
+  workspacePath: string;
+  storePath: string;
+  name: string;
+  lastOpenedAt: number;
+}
+
 export interface NodeData {
   id: string;
   x: number;
@@ -65,6 +129,9 @@ export interface NodeData {
   claim?: TaskClaim;
   acceptanceCriteria?: AcceptanceCriterion[];
   verification?: VerificationRecord;
+  linkedFiles?: string[];
+  groupId?: string;
+  drift?: NodeDriftInfo;
 }
 
 export interface EdgeData {
@@ -92,6 +159,16 @@ export interface ProjectRecord {
   nodes: NodeData[];
   edges: EdgeData[];
   proposals?: PlanProposal[];
+  groups?: NodeGroup[];
+  autopilotState?: AutopilotState;
+  workspacePath?: string;
+}
+
+export interface RuntimeLocalDocument {
+  version: 1;
+  updatedAt: number;
+  claims: Record<string, Record<string, TaskClaim>>;
+  autopilotStates: Record<string, AutopilotState>;
 }
 
 export interface StoreDocument {
@@ -118,7 +195,10 @@ export interface ProjectSummary {
   teamMembers?: TeamMember[];
   nodeCount: number;
   edgeCount: number;
+  groupCount: number;
   pendingProposalCount: number;
+  autopilotState: AutopilotState;
+  workspacePath?: string;
   statusCounts: StatusCounts;
 }
 
