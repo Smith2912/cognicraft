@@ -21,6 +21,7 @@ export const config = {
   // Authentication
   JWT_SECRET: process.env.JWT_SECRET || 'your-super-secret-jwt-key-here',
   JWT_EXPIRES_IN: process.env.JWT_EXPIRES_IN || '7d',
+  JWT_REFRESH_EXPIRES_IN: process.env.JWT_REFRESH_EXPIRES_IN || '30d',
   REFRESH_TOKEN_SECRET: process.env.REFRESH_TOKEN_SECRET || 'your-super-secret-refresh-token-key',
 
   // GitHub OAuth
@@ -30,11 +31,6 @@ export const config = {
 
   // Frontend URL
   FRONTEND_URL: process.env.FRONTEND_URL || 'http://localhost:5173',
-
-  // Stripe Configuration
-  STRIPE_SECRET_KEY: process.env.STRIPE_SECRET_KEY,
-  STRIPE_WEBHOOK_SECRET: process.env.STRIPE_WEBHOOK_SECRET,
-  STRIPE_PRICE_ID_PRO: process.env.STRIPE_PRICE_ID_PRO,
 
   // Rate Limiting
   RATE_LIMIT_WINDOW_MS: parseInt(process.env.RATE_LIMIT_WINDOW_MS || '900000', 10),
@@ -48,11 +44,24 @@ export const config = {
   LOG_LEVEL: process.env.LOG_LEVEL || 'info',
 };
 
+export const isGitHubOAuthConfigured = Boolean(
+  config.GITHUB_CLIENT_ID && config.GITHUB_CLIENT_SECRET
+);
+
+const isWeakSecret = (value?: string): boolean => {
+  if (!value) return true;
+  if (value.length < 32) return true;
+  return value.includes('your-super-secret');
+};
+
 // Validate required environment variables for production
 if (config.NODE_ENV === 'production') {
   const requiredEnvVars = [
+    'DATABASE_URL',
+    'JWT_SECRET',
+    'REFRESH_TOKEN_SECRET',
     'GITHUB_CLIENT_ID',
-    'GITHUB_CLIENT_SECRET'
+    'GITHUB_CLIENT_SECRET',
   ];
 
   for (const envVar of requiredEnvVars) {
@@ -61,14 +70,17 @@ if (config.NODE_ENV === 'production') {
       process.exit(1);
     }
   }
-} else {
-  // Development mode - warn about missing keys but don't exit
-  const optionalInDev = ['GITHUB_CLIENT_ID', 'GITHUB_CLIENT_SECRET'];
 
-  for (const envVar of optionalInDev) {
-    if (!process.env[envVar]) {
-      console.warn(`⚠️  Missing environment variable: ${envVar} (features will be disabled)`);
-    }
+  if (isWeakSecret(process.env.JWT_SECRET) || isWeakSecret(process.env.REFRESH_TOKEN_SECRET)) {
+    console.error('❌ JWT_SECRET and REFRESH_TOKEN_SECRET must be at least 32 characters and not use default placeholders.');
+    process.exit(1);
+  }
+} else if (config.NODE_ENV !== 'test') {
+  if (!isGitHubOAuthConfigured) {
+    console.warn('⚠️  Missing GITHUB_CLIENT_ID/GITHUB_CLIENT_SECRET (GitHub OAuth endpoints will return 503)');
+  }
+  if (!config.OPENCLAW_TOKEN) {
+    console.warn('⚠️  Missing OPENCLAW_TOKEN (OpenClaw API and WebSocket endpoints will be disabled)');
   }
 }
 

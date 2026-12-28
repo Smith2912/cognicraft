@@ -16,9 +16,10 @@ npm install
 cp .env.example .env
 
 # Configure frontend environment
-# Edit .env and set:
-VITE_API_URL=http://localhost:3001
-VITE_GITHUB_CLIENT_ID=your_github_client_id
+# Edit .env and leave VITE_API_URL empty in dev so Vite proxies /api and /health:
+VITE_API_URL=
+VITE_OPENCLAW_TOKEN=change-me-to-a-strong-random-token
+VITE_GITHUB_CLIENT_ID=your_github_client_id_here
 ```
 
 ### 2. Backend Setup
@@ -39,9 +40,10 @@ cp .env.example .env
 ### 3. Database Setup
 ```bash
 # Create PostgreSQL database
-createdb cognicraft_dev
+createdb cognicraft
 
-# The backend will automatically create tables on first run
+# Apply SQL migrations (001 through 007)
+cd backend && npm run migrate
 ```
 
 ### 4. GitHub OAuth Setup
@@ -129,8 +131,8 @@ AppWithAuth (wrapper)
 - Ensure callback URL matches GitHub app settings
 
 ### "Backend Connection Failed"
-- Verify backend is running on port 3001
-- Check VITE_API_URL in frontend .env
+- Verify backend is running on port 3001 (`curl http://localhost:3001/health`)
+- Leave `VITE_API_URL` empty in dev (or set to the backend origin without a trailing `/api`)
 - Check database connection in backend
 
 ### "Migration Failed"

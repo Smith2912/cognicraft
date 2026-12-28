@@ -2,11 +2,11 @@
 -- Description: Add preferred_ai_model and ai_provider_preference columns
 
 ALTER TABLE users 
-ADD COLUMN preferred_ai_model VARCHAR(255) DEFAULT 'openai/gpt-3.5-turbo',
-ADD COLUMN ai_provider_preference VARCHAR(20) DEFAULT 'auto' CHECK (ai_provider_preference IN ('openrouter', 'gemini', 'auto'));
+ADD COLUMN IF NOT EXISTS preferred_ai_model VARCHAR(255) DEFAULT 'openai/gpt-3.5-turbo',
+ADD COLUMN IF NOT EXISTS ai_provider_preference VARCHAR(20) DEFAULT 'auto' CHECK (ai_provider_preference IN ('openrouter', 'gemini', 'auto'));
 
 -- Add indexes for better query performance
-CREATE INDEX idx_users_ai_preferences ON users(ai_provider_preference, preferred_ai_model);
+CREATE INDEX IF NOT EXISTS idx_users_ai_preferences ON users(ai_provider_preference, preferred_ai_model);
 
 -- Update existing users to have default preferences
 UPDATE users 

@@ -1,5 +1,5 @@
 import React, { useState, useCallback, useEffect, useRef, useReducer, useMemo } from 'react';
-import { NodeData, EdgeData, NodeStatus, Point, ChatMessage, User as LegacyUser, Project as LegacyProject } from './types';
+import { NodeData, EdgeData, NodeStatus, Point, ChatMessage, AiAction, User as LegacyUser, Project as LegacyProject } from './types';
 import { NODE_WIDTH, NODE_HEIGHT, GRID_SIZE } from './constants';
 import { appReducer, createInitialAppState, HistoryState, StateUpdater } from './appReducer';
 import { getAiProvider } from './services/aiProvider';
@@ -8,16 +8,19 @@ import { generatePlanMarkdown } from './services/markdownService';
 import { autoLayoutNodes } from './services/layoutService';
 import { parseAiActionsFromResponse } from './services/aiActions';
 
-// New backend service imports
+// Backend service imports
 import { 
   authService, 
   projectService,
   projectRepository,
   openclawService,
   apiClient,
+  generateUuid,
   type Project as BackendProject,
   type User as BackendUser
 } from './services/index.js';
+
+import type { AuthState } from './components/AuthWrapper';
 
 import NodePlannerCanvas, { NodePlannerCanvasHandle } from './components/NodePlannerCanvas';
 import NodeEditorSidebar from './components/NodeEditorSidebar';
@@ -29,13 +32,17 @@ import ContextMenu from './components/ContextMenu';
 import MainLayout from './components/layout/MainLayout';
 import Toast, { ToastMessage, ToastType } from './components/Toast';
 
-const generateId = (prefix: string = 'id'): string => `${prefix}-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
+const generateId = (_prefix?: string): string => generateUuid();
 
 // Convert BackendUser to LegacyUser format for compatibility
 const convertBackendUserToLegacy = (backendUser: BackendUser): LegacyUser => ({
   username: backendUser.username,
-  avatarUrl: `https://github.com/${backendUser.username}.png`
+  avatarUrl: backendUser.avatar_url || `https://github.com/${backendUser.username}.png`
 });
+
+interface AppProps {
+  authState?: AuthState;
+}
 
 interface ContextMenuState {
   clientX: number;
@@ -46,13 +53,15 @@ interface ContextMenuState {
   edgeId?: string;
 }
 
-const App: React.FC = () => {
-  // Backend integration state
-  const [isAuthenticated, setIsAuthenticated] = useState<boolean>(false);
-  const [currentUser, setCurrentUser] = useState<LegacyUser | null>(null);
+const App: React.FC<AppProps> = ({ authState }) => {
+  // Backend integration state (synced from AuthWrapper when provided)
+  const [isAuthenticated, setIsAuthenticated] = useState<boolean>(authState?.isAuthenticated ?? false);
+  const [currentUser, setCurrentUser] = useState<LegacyUser | null>(() => {
+    if (authState?.user) return convertBackendUserToLegacy(authState.user);
+    return projectRepository.loadUser();
+  });
   const [backendProjects, setBackendProjects] = useState<BackendProject[]>([]);
-  const [isLoading, setIsLoading] = useState<boolean>(true);
-  // Migration state hooks removed in Phase 3
+  const [isLoading, setIsLoading] = useState<boolean>(authState ? authState.isLoading : true);
   const [isOnline, setIsOnline] = useState<boolean>(navigator.onLine);
   
   // Legacy state (for backward compatibility during transition)
@@ -98,14 +107,33 @@ const App: React.FC = () => {
 
   const [apiHealthy, setApiHealthy] = useState<boolean>(true);
   const [isCheckingHealth, setIsCheckingHealth] = useState<boolean>(false);
+  const isCheckingHealthRef = useRef(false);
   const [requireAiApproval, setRequireAiApproval] = useState<boolean>(() => {
     const stored = localStorage.getItem('cognicraft_require_ai_approval');
-    return stored === 'true';
+    return stored === null ? true : stored === 'true';
   });
   const [pendingAiActions, setPendingAiActions] = useState<Array<{ id: string; projectId: string; actions: AiAction[] }>>([]);
 
+  const backendProjectsRef = useRef<BackendProject[]>([]);
+  useEffect(() => {
+    backendProjectsRef.current = backendProjects;
+  }, [backendProjects]);
+
+  const nodesRef = useRef<NodeData[]>(nodes);
+  useEffect(() => {
+    nodesRef.current = nodes;
+  }, [nodes]);
+
+  const edgesRef = useRef<EdgeData[]>(edges);
+  useEffect(() => {
+    edgesRef.current = edges;
+  }, [edges]);
+
+  const seenOpenClawActionIdsRef = useRef<Set<string>>(new Set());
+
   const checkApiHealth = useCallback(async () => {
-    if (isCheckingHealth) return;
+    if (isCheckingHealthRef.current) return;
+    isCheckingHealthRef.current = true;
     setIsCheckingHealth(true);
     try {
       const ok = await apiClient.health();
@@ -114,9 +142,10 @@ const App: React.FC = () => {
         pushToast('warning', 'Backend unavailable', 'Unable to reach the API. Some features may not work.');
       }
     } finally {
+      isCheckingHealthRef.current = false;
       setIsCheckingHealth(false);
     }
-  }, [isCheckingHealth, pushToast]);
+  }, [pushToast]);
 
   // Reset processed messages when switching projects
   useEffect(() => {
@@ -142,68 +171,61 @@ const App: React.FC = () => {
     return () => clearInterval(interval);
   }, []);
 
-  // Initialize authentication and online status
+  // Sync authentication state from AuthWrapper (single source of truth) or initialize standalone
   useEffect(() => {
     let isMounted = true;
 
-    const initializeApp = async () => {
-      console.log('[App] Initializing application...');
-      
-      try {
-        // Check authentication status
-        const isUserAuthenticated = await authService.isAuthenticated();
-        
-        if (isMounted) {
-          setIsAuthenticated(isUserAuthenticated);
-          
-          if (isUserAuthenticated) {
-            // Load user data
-            const userData = await authService.getCurrentUser();
-            if (userData && isMounted) {
-              setCurrentUser(convertBackendUserToLegacy(userData));
-              console.log('[App] User authenticated:', userData.username);
-              
-              // Load backend projects
-              try {
-                const projects = await projectService.getProjects();
-                if (isMounted) {
-                  setBackendProjects(projects);
-                  console.log('[App] Loaded', projects.length, 'backend projects');
-                }
-              } catch (error) {
-                console.error('[App] Failed to load backend projects:', error);
-              }
-            }
-          } else {
-            console.log('[App] User not authenticated - running in local mode');
-          }
-          
-          setIsLoading(false);
-        }
-      } catch (error) {
-        console.error('[App] Authentication check failed:', error);
-        if (isMounted) {
-          setIsAuthenticated(false);
-          setIsLoading(false);
-        }
-      }
-    };
-
-    // Handle online/offline status
     const handleOnline = () => setIsOnline(true);
     const handleOffline = () => setIsOnline(false);
-    
+
     window.addEventListener('online', handleOnline);
     window.addEventListener('offline', handleOffline);
 
-    initializeApp();
+    if (authState) {
+      setIsAuthenticated(authState.isAuthenticated);
+      if (authState.user) {
+        setCurrentUser(convertBackendUserToLegacy(authState.user));
+      } else if (!authState.isAuthenticated) {
+        setCurrentUser(projectRepository.loadUser());
+      }
+      setIsLoading(authState.isLoading);
+    } else {
+      const initializeStandaloneAuth = async () => {
+        try {
+          const isUserAuthenticated = authService.isAuthenticated();
+          if (isMounted) {
+            setIsAuthenticated(isUserAuthenticated);
+            if (isUserAuthenticated) {
+              const userData = await authService.getCurrentUser();
+              if (userData && isMounted) {
+                setCurrentUser(convertBackendUserToLegacy(userData));
+              }
+            }
+            setIsLoading(false);
+          }
+        } catch (error) {
+          console.error('[App] Authentication check failed:', error);
+          if (isMounted) {
+            setIsAuthenticated(false);
+            setIsLoading(false);
+          }
+        }
+      };
+      initializeStandaloneAuth();
+    }
 
     return () => {
       isMounted = false;
       window.removeEventListener('online', handleOnline);
       window.removeEventListener('offline', handleOffline);
     };
-  }, []);
+  }, [authState, authState?.isAuthenticated, authState?.user?.id, authState?.isLoading]);
+
+  useEffect(() => {
+    if (authState?.authError) {
+      pushToast('error', 'Authentication failed', authState.authError);
+    }
+  }, [authState?.authError, pushToast]);
 
   useEffect(() => {
     apiClient.setErrorHandler((error) => {
@@ -213,8 +235,9 @@ const App: React.FC = () => {
       }
       if (error.status === 401) {
         pushToast('warning', 'Session expired', 'Please log in again.');
+        authState?.clearSession();
         setIsAuthenticated(false);
-        setCurrentUser(null);
+        setCurrentUser(projectRepository.loadUser());
         setBackendProjects([]);
         return;
       }
@@ -224,7 +247,7 @@ const App: React.FC = () => {
     });
 
     return () => apiClient.setErrorHandler(undefined);
-  }, [pushToast]);
+  }, [pushToast, authState]);
 
   useEffect(() => {
     localStorage.setItem('cognicraft_require_ai_approval', requireAiApproval ? 'true' : 'false');
@@ -244,64 +267,39 @@ const App: React.FC = () => {
     
     try {
       if (isAuthenticated && isOnline) {
-        // Try to load from backend first
-        try {
-          const backendProject = backendProjects.find(p => p.id === projectId);
-          if (backendProject) {
-            console.log('[App] Loading project data from backend');
-            try {
-              const remote = await projectService.getProject(projectId);
-              if (remote?.canvas) {
-                const remoteNodes = (remote.canvas.nodes || []).map((node: any) => ({
-                  id: node.id,
-                  x: node.x_position ?? node.x ?? GRID_SIZE * 2,
-                  y: node.y_position ?? node.y ?? GRID_SIZE * 2,
-                  title: node.title || 'New Task',
-                  description: node.description || '',
-                  status: node.status || NodeStatus.ToDo,
-                  width: node.width || NODE_WIDTH,
-                  height: node.height || NODE_HEIGHT,
-                  tags: Array.isArray(node.tags) ? node.tags : [],
-                  iconId: node.icon_id || node.iconId || 'github',
-                  githubIssueUrl: node.github_issue_url || node.githubIssueUrl || undefined,
-                }));
+        const backendProject = backendProjectsRef.current.find(p => p.id === projectId);
+        if (backendProject) {
+          try {
+            const remote = await projectService.getProject(projectId);
+            if (remote?.canvas) {
+              const remoteNodes = remote.canvas.nodes || [];
+              const remoteEdges = remote.canvas.edges || [];
 
-                const remoteEdges = (remote.canvas.edges || []).map((edge: any) => ({
-                  id: edge.id,
-                  sourceId: edge.source_node_id || edge.sourceId,
-                  targetId: edge.target_node_id || edge.targetId,
-                  sourceHandle: edge.source_handle || edge.sourceHandle,
-                  targetHandle: edge.target_handle || edge.targetHandle,
-                }));
-
-                if (remoteNodes.length || remoteEdges.length) {
-                  dispatch({
-                    type: 'INIT_PROJECT_STATE',
-                    payload: {
-                      nodes: remoteNodes,
-                      edges: remoteEdges,
-                      selectedNodeIds: [],
-                      selectedEdgeId: null,
-                      history: [{ nodes: remoteNodes, edges: remoteEdges, selectedNodeIds: [], selectedEdgeId: null }],
-                      historyIndex: 0,
-                    },
-                  });
-                  setChatMessages([{
-                    id: generateId('ai-greet'), sender: 'ai',
-                    text: "Hello! I'm your AI planning assistant. How can I help you structure your project today?",
-                    timestamp: Date.now()
-                  }]);
-                  setConnectingInfo(null);
-                  if (canvasRef.current) canvasRef.current.fitView(remoteNodes);
-                  return;
-                }
+              if (remoteNodes.length || remoteEdges.length) {
+                dispatch({
+                  type: 'INIT_PROJECT_STATE',
+                  payload: {
+                    nodes: remoteNodes,
+                    edges: remoteEdges,
+                    selectedNodeIds: [],
+                    selectedEdgeId: null,
+                    history: [{ nodes: remoteNodes, edges: remoteEdges, selectedNodeIds: [], selectedEdgeId: null }],
+                    historyIndex: 0,
+                  },
+                });
+                setChatMessages([{
+                  id: generateId('ai-greet'), sender: 'ai',
+                  text: "Hello! I'm your AI planning assistant. How can I help you structure your project today?",
+                  timestamp: Date.now()
+                }]);
+                setConnectingInfo(null);
+                if (canvasRef.current) canvasRef.current.fitView(remoteNodes);
+                return;
               }
-            } catch (error) {
-              console.warn('[App] Failed to load project data from backend, falling back to localStorage:', error);
             }
+          } catch (error) {
+            console.warn('[App] Failed to load project data from backend, falling back to localStorage:', error);
           }
-        } catch (error) {
-          console.warn('[App] Failed to load from backend, falling back to localStorage:', error);
         }
       }
       
@@ -389,30 +387,45 @@ const App: React.FC = () => {
       }]);
       setConnectingInfo(null);
     }
-     }, [isAuthenticated, isOnline, backendProjects, pushToast]);
+  }, [isAuthenticated, isOnline, pushToast]);
 
-  // Initialize projects (after authentication is determined)
+  // Initialize projects once auth status settles (without re-running on CRUD updates to backendProjects)
+  const loadProjectDataRef = useRef(loadProjectData);
   useEffect(() => {
-    if (isLoading) return; // Wait for auth to complete
-    
-    const initializeProjects = () => {
-      console.log('[App] Initializing projects...');
-      
-      // Load legacy localStorage projects for backward compatibility
+    loadProjectDataRef.current = loadProjectData;
+  }, [loadProjectData]);
+
+  useEffect(() => {
+    if (isLoading) return;
+    let isMounted = true;
+
+    const initializeProjects = async () => {
       const savedProjects = projectRepository.loadProjects();
       const savedCurrentProjectId = projectRepository.loadCurrentProjectId();
 
-      let loadedProjects: LegacyProject[] = [];
-      if (savedProjects.length > 0) {
-        loadedProjects = savedProjects.map((p: LegacyProject) => ({
-          ...p,
-          githubRepoUrl: p.githubRepoUrl || '',
-          teamMemberUsernames: Array.isArray(p.teamMemberUsernames) ? p.teamMemberUsernames : []
-        }));
+      let loadedProjects: LegacyProject[] = savedProjects.map((p: LegacyProject) => ({
+        ...p,
+        githubRepoUrl: p.githubRepoUrl || '',
+        teamMemberUsernames: Array.isArray(p.teamMemberUsernames) ? p.teamMemberUsernames : []
+      }));
+
+      let fetchedBackendProjects: BackendProject[] = [];
+      if (isAuthenticated && navigator.onLine) {
+        try {
+          fetchedBackendProjects = await projectService.getProjects();
+          if (!isMounted) return;
+          setBackendProjects(fetchedBackendProjects);
+          backendProjectsRef.current = fetchedBackendProjects;
+        } catch (error) {
+          console.error('[App] Failed to load backend projects:', error);
+        }
+      } else if (!isAuthenticated) {
+        setBackendProjects([]);
+        backendProjectsRef.current = [];
       }
 
-      if (isAuthenticated && backendProjects.length > 0) {
-        const backendAsLegacy: LegacyProject[] = backendProjects.map(p => {
+      if (isAuthenticated && fetchedBackendProjects.length > 0) {
+        const backendAsLegacy: LegacyProject[] = fetchedBackendProjects.map(p => {
           const teamMembers = Array.isArray(p.team_members)
             ? p.team_members
             : (Array.isArray(p.team_member_usernames)
@@ -422,7 +435,7 @@ const App: React.FC = () => {
           return {
             id: p.id,
             name: p.name,
-            ownerUsername: currentUser?.username || 'local',
+            ownerUsername: authState?.user?.username || currentUser?.username || 'local',
             createdAt: p.created_at ? Date.parse(p.created_at) : Date.now(),
             githubRepoUrl: p.github_repo_url || '',
             teamMemberUsernames: teamMembers.map(member => member.username),
@@ -436,22 +449,19 @@ const App: React.FC = () => {
         loadedProjects = Array.from(merged.values());
       }
 
-      setProjects(loadedProjects);
+      if (!isMounted) return;
 
-      // Determine active project
       let activeProjectId = savedCurrentProjectId;
       if (loadedProjects.length > 0) {
+        setProjects(loadedProjects);
         if (!activeProjectId || !loadedProjects.find(p => p.id === activeProjectId)) {
-          console.log("[App Init] No valid current project ID found, defaulting to first project.");
-          activeProjectId = loadedProjects[0].id; 
+          activeProjectId = loadedProjects[0].id;
         }
-      } else { 
-        console.log("[App Init] No projects found, creating default project.");
-        const defaultProjectName = "Default Project";
+      } else {
         const newProject: LegacyProject = {
           id: generateId('project'),
-          name: defaultProjectName,
-          ownerUsername: currentUser?.username || 'local',
+          name: 'Default Project',
+          ownerUsername: authState?.user?.username || currentUser?.username || 'local',
           createdAt: Date.now(),
           githubRepoUrl: '',
           teamMemberUsernames: [],
@@ -459,16 +469,19 @@ const App: React.FC = () => {
         setProjects([newProject]);
         activeProjectId = newProject.id;
       }
-      
-      console.log(`[App Init] Setting current project ID to: ${activeProjectId}`);
+
       setCurrentProjectId(activeProjectId);
-      if(activeProjectId) {
-        loadProjectData(activeProjectId);
+      if (activeProjectId) {
+        loadProjectDataRef.current(activeProjectId);
       }
     };
 
     initializeProjects();
-  }, [isLoading, currentUser?.username, loadProjectData, isAuthenticated, backendProjects]);
+
+    return () => {
+      isMounted = false;
+    };
+  }, [isLoading, isAuthenticated, authState?.user?.id]);
 
   // Auto-save project data with backend integration
   useEffect(() => {
@@ -699,9 +712,10 @@ const App: React.FC = () => {
       const subtasks = Array.isArray(payload.subtasks) ? payload.subtasks : [];
       if (subtasks.length === 0) return;
 
+      const currentNodes = nodesRef.current;
       const parentNode = parentNodeId
-        ? nodes.find(n => n.id === parentNodeId)
-        : nodes.find(n => n.title === parentNodeTitle);
+        ? currentNodes.find(n => n.id === parentNodeId)
+        : currentNodes.find(n => n.title === parentNodeTitle);
       if (!parentNode) return;
 
       const createdNodes: NodeData[] = [];
@@ -714,7 +728,7 @@ const App: React.FC = () => {
         const newNode: NodeData = {
           id: nodeId,
           x: task.x ?? baseX,
-          y: task.y ?? baseY + index * GRID_SIZE * 2,
+          y: task.y ?? baseY + index * (NODE_HEIGHT + GRID_SIZE * 2),
           title: task.title || `Subtask ${index + 1}`,
           description: task.description || '',
           status: task.status || NodeStatus.ToDo,
@@ -738,7 +752,12 @@ const App: React.FC = () => {
       setEdgesInternal(prev => [...prev, ...createdEdges]);
       commitHistory();
     }
-  }, [GRID_SIZE, NODE_HEIGHT, NODE_WIDTH, commitHistory, nodes, setEdgesInternal, setNodesInternal]);
+  }, [commitHistory, setEdgesInternal, setNodesInternal]);
+
+  const applyOpenClawActionRef = useRef(applyOpenClawAction);
+  useEffect(() => {
+    applyOpenClawActionRef.current = applyOpenClawAction;
+  }, [applyOpenClawAction]);
 
   const previousProjectIdRef = useRef<string | null>(null);
   useEffect(() => {
@@ -755,39 +774,32 @@ const App: React.FC = () => {
   useEffect(() => {
     if (!currentProjectId) return;
 
+    let cancelled = false;
+    let pollingEnabled = false;
+
     const addRecent = (action: { action: string; payload?: any }) => {
       setRecentOpenclawActions(prev => [{ ...action, timestamp: Date.now() }, ...prev].slice(0, 25));
     };
 
-    const onAction = (action: any) => {
-      applyOpenClawAction(action);
+    const onAction = (action: { actionId?: string; action: string; payload?: any }) => {
+      if (cancelled) return;
+      if (action.actionId) {
+        if (seenOpenClawActionIdsRef.current.has(action.actionId)) return;
+        seenOpenClawActionIdsRef.current.add(action.actionId);
+        if (seenOpenClawActionIdsRef.current.size > 500) {
+          const oldest = seenOpenClawActionIdsRef.current.values().next().value;
+          if (oldest) seenOpenClawActionIdsRef.current.delete(oldest);
+        }
+      }
+      applyOpenClawActionRef.current(action);
       addRecent(action);
     };
 
-    let pollingEnabled = false;
-    try {
-      const socket = openclawService.connectWebSocket(currentProjectId, onAction);
-      openclawSocketRef.current = socket;
-
-      socket.addEventListener('close', () => {
-        if (pollingEnabled) return;
-        pollingEnabled = true;
-        const interval = window.setInterval(async () => {
-          try {
-            const actions = await openclawService.pollActions(currentProjectId);
-            actions.forEach(a => onAction(a));
-          } catch (error) {
-            console.warn('[OpenClaw] Poll failed:', error);
-          }
-        }, 2000);
-        openclawPollRef.current = interval;
-      });
-    } catch {
+    const startPolling = () => {
+      if (cancelled || pollingEnabled) return;
       pollingEnabled = true;
-    }
-
-    if (pollingEnabled) {
       const interval = window.setInterval(async () => {
+        if (cancelled) return;
         try {
           const actions = await openclawService.pollActions(currentProjectId);
           actions.forEach(a => onAction(a));
@@ -796,9 +808,21 @@ const App: React.FC = () => {
         }
       }, 2000);
       openclawPollRef.current = interval;
+    };
+
+    try {
+      const socket = openclawService.connectWebSocket(currentProjectId, onAction);
+      openclawSocketRef.current = socket;
+
+      socket.addEventListener('close', () => {
+        startPolling();
+      });
+    } catch {
+      startPolling();
     }
 
     return () => {
+      cancelled = true;
       if (openclawPollRef.current) {
         window.clearInterval(openclawPollRef.current);
         openclawPollRef.current = null;
@@ -808,7 +832,7 @@ const App: React.FC = () => {
         openclawSocketRef.current = null;
       }
     };
-  }, [currentProjectId, applyOpenClawAction]);
+  }, [currentProjectId]);
 
   // History management is handled in appReducer.
 
@@ -834,15 +858,44 @@ const App: React.FC = () => {
         return;
       }
 
+      if (hasModifier && key === 'z') {
+        event.preventDefault();
+        if (event.shiftKey) {
+          dispatch({ type: 'REDO' });
+        } else {
+          dispatch({ type: 'UNDO' });
+        }
+        return;
+      }
+
+      if (hasModifier && key === 'y') {
+        event.preventDefault();
+        dispatch({ type: 'REDO' });
+        return;
+      }
+
       if (selectedEdgeId && (event.key === 'Delete' || event.key === 'Backspace')) {
+        event.preventDefault();
         setEdgesInternal(prevEdges => prevEdges.filter(edge => edge.id !== selectedEdgeId));
-        setSelectedEdgeIdInternal(null); 
-        commitHistory(); 
+        setSelectedEdgeIdInternal(null);
+        commitHistory();
+        return;
+      }
+
+      if (selectedNodeIds.length > 0 && (event.key === 'Delete' || event.key === 'Backspace')) {
+        event.preventDefault();
+        const selectedSet = new Set(selectedNodeIds);
+        setNodesInternal(prevNodes => prevNodes.filter(node => !selectedSet.has(node.id)));
+        setEdgesInternal(prevEdges => prevEdges.filter(edge =>
+          !selectedSet.has(edge.sourceId) && !selectedSet.has(edge.targetId)
+        ));
+        setSelectedNodeIdsInternal([]);
+        commitHistory();
       }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [selectedEdgeId, currentProjectId, commitHistory, copySelectedNodes, pasteCopiedNodes, setEdgesInternal, setSelectedEdgeIdInternal]);
+  }, [selectedEdgeId, selectedNodeIds, currentProjectId, commitHistory, copySelectedNodes, pasteCopiedNodes, setEdgesInternal, setNodesInternal, setSelectedEdgeIdInternal, setSelectedNodeIdsInternal]);
 
 
   const calculateNewNodePosition = useCallback((parentNode?: NodeData, existingSubtasks?: NodeData[], specificPoint?: Point) => {
@@ -939,46 +992,6 @@ const App: React.FC = () => {
     }
   }, [currentProjectId, commitHistory]);
 
-  const handleAddNodeFromAI = useCallback((title: string, description: string, projectId: string, status: NodeStatus = NodeStatus.ToDo, tags: string[] = [], iconId: string = 'github', githubIssueUrl?: string): NodeData | null => {
-    console.log("[handleAddNodeFromAI] Called with projectId:", projectId, "Title:", title);
-    if (!projectId) {
-      console.error("[handleAddNodeFromAI] Aborting: Null or invalid projectId provided:", projectId);
-      return null;
-    }
-
-    // Check if a node with the same title was recently created (within 30 seconds)
-    const now = Date.now();
-    const recentTimestamp = recentlyCreatedNodes.get(title.toLowerCase());
-    if (recentTimestamp && (now - recentTimestamp) < 30000) {
-      console.warn("[handleAddNodeFromAI] Duplicate node creation prevented for title:", title, "Recent timestamp:", recentTimestamp);
-      return null;
-    }
-
-    // Check if a node with the same title already exists
-    const existingNode = nodes.find(node => node.title.toLowerCase() === title.toLowerCase());
-    if (existingNode) {
-      console.warn("[handleAddNodeFromAI] Node with same title already exists:", title, "Existing node ID:", existingNode.id);
-      return existingNode; // Return existing node instead of creating duplicate
-    }
-
-    const { x, y } = calculateNewNodePosition(); 
-    const newNode: NodeData = {
-      id: generateId('node'), x, y, title, description, status,
-      width: NODE_WIDTH, height: NODE_HEIGHT, tags: tags, iconId: iconId || 'github',
-      githubIssueUrl: githubIssueUrl || undefined, 
-    };
-    console.log("[handleAddNodeFromAI] Creating node:", newNode.id, "for project:", projectId);
-    
-    // Track this node creation
-    setRecentlyCreatedNodes(prev => new Map([...prev, [title.toLowerCase(), now]]));
-    
-    setNodesInternal(prev => [...prev, newNode]);
-    setSelectedNodeIdsInternal([newNode.id]); 
-    setSelectedEdgeIdInternal(null); 
-    // Note: history commit is typically called by the caller (processAiResponseForAction) after all parts of an AI action are done.
-    return newNode;
-  }, [calculateNewNodePosition, recentlyCreatedNodes, nodes]);
-
   const handleUpdateNode = useCallback((updatedNode: NodeData) => {
     if (!currentProjectId) return;
     setNodesInternal(prev => 
@@ -1058,6 +1071,66 @@ const App: React.FC = () => {
     return newSubtaskNode;
   }, [nodes]);
 
+  const handleAddSubtaskNodes = useCallback((
+    parentNodeId: string,
+    subtaskTitles: string[],
+    subtaskDescription?: string
+  ): NodeData[] => {
+    if (!currentProjectId || subtaskTitles.length === 0) return [];
+
+    const parentNode = nodesRef.current.find(node => node.id === parentNodeId);
+    if (!parentNode) return [];
+
+    const existingChildren = edgesRef.current
+      .filter(edge => edge.sourceId === parentNodeId)
+      .map(edge => nodesRef.current.find(n => n.id === edge.targetId))
+      .filter((n): n is NodeData => Boolean(n));
+
+    const startX = parentNode.x + (parentNode.width || NODE_WIDTH) + GRID_SIZE * 2.5;
+    let nextY = existingChildren.length > 0
+      ? Math.max(...existingChildren.map(n => n.y + (n.height || NODE_HEIGHT))) + GRID_SIZE * 1.5
+      : parentNode.y;
+
+    const newNodes: NodeData[] = [];
+    const newEdges: EdgeData[] = [];
+
+    for (const rawTitle of subtaskTitles) {
+      const title = rawTitle.trim();
+      if (!title) continue;
+      const newSubtask: NodeData = {
+        id: generateId('subtask'),
+        x: Math.round(startX / GRID_SIZE) * GRID_SIZE,
+        y: Math.round(nextY / GRID_SIZE) * GRID_SIZE,
+        title,
+        description: subtaskDescription || `Subtask of: ${parentNode.title}`,
+        status: NodeStatus.ToDo,
+        width: NODE_WIDTH,
+        height: NODE_HEIGHT,
+        tags: [],
+        iconId: 'github',
+      };
+      newNodes.push(newSubtask);
+      newEdges.push({
+        id: generateId('edge'),
+        sourceId: parentNodeId,
+        targetId: newSubtask.id,
+        sourceHandle: 'right',
+        targetHandle: 'left',
+      });
+      nextY += NODE_HEIGHT + GRID_SIZE * 1.5;
+    }
+
+    if (newNodes.length > 0) {
+      setNodesInternal(prev => [...prev, ...newNodes]);
+      setEdgesInternal(prev => [...prev, ...newEdges]);
+      setSelectedNodeIdsInternal([newNodes[newNodes.length - 1].id]);
+      setSelectedEdgeIdInternal(null);
+      commitHistory();
+    }
+
+    return newNodes;
+  }, [currentProjectId, setNodesInternal, setEdgesInternal, setSelectedNodeIdsInternal, setSelectedEdgeIdInternal, commitHistory]);
+
   const applyAiActions = useCallback((actions: AiAction[], projectIdForAction: string | null, messageId: string) => {
     if (!projectIdForAction) {
       console.warn('[applyAiActions] No project ID provided');
@@ -1069,49 +1142,99 @@ const App: React.FC = () => {
       return false;
     }
 
-    let actionsProcessed = false;
+    const workingNodes: NodeData[] = [...nodesRef.current];
+    const workingEdges: EdgeData[] = [...edgesRef.current];
+    const newNodes: NodeData[] = [];
+    const newEdges: EdgeData[] = [];
+    const now = Date.now();
+    const newlyCreatedTitles = new Map<string, number>();
+
+    const nextRootPosition = (): Point => {
+      if (workingNodes.length === 0) {
+        return { x: GRID_SIZE * 2, y: GRID_SIZE * 2 };
+      }
+      const xOffset = GRID_SIZE * 1.5;
+      const lastNode = workingNodes.reduce((latest, current) =>
+        (current.y > latest.y || (current.y === latest.y && current.x > latest.x)) ? current : latest,
+        workingNodes[0]
+      );
+      return {
+        x: Math.round((lastNode.x + (lastNode.width || NODE_WIDTH) + xOffset) / GRID_SIZE) * GRID_SIZE,
+        y: Math.round(lastNode.y / GRID_SIZE) * GRID_SIZE,
+      };
+    };
 
     for (const actionData of actions) {
       if (actionData.action === 'CREATE_NODE') {
-        console.log('[applyAiActions] Processing CREATE_NODE action:', actionData);
-
-        const newNode = handleAddNodeFromAI(
-          actionData.title || 'Untitled Node',
-          actionData.description || '',
-          projectIdForAction,
-          NodeStatus.ToDo,
-          actionData.tags || [],
-          actionData.iconId || 'github',
-          actionData.githubIssueUrl
-        );
-
-        if (newNode) {
-          console.log('[applyAiActions] Successfully created node:', newNode.id);
-          actionsProcessed = true;
+        const title = (actionData.title || 'Untitled Node').trim();
+        const lowerTitle = title.toLowerCase();
+        const recentTimestamp = recentlyCreatedNodes.get(lowerTitle) ?? newlyCreatedTitles.get(lowerTitle);
+        if (recentTimestamp && (now - recentTimestamp) < 30000) {
+          continue;
         }
-      } else if (actionData.action === 'CREATE_SUBTASKS') {
-        console.log('[applyAiActions] Processing CREATE_SUBTASKS action:', actionData);
+        if (workingNodes.some(node => node.title.toLowerCase() === lowerTitle)) {
+          continue;
+        }
 
-        const parentNode = nodes.find(node =>
+        const pos = nextRootPosition();
+        const newNode: NodeData = {
+          id: generateId('node'),
+          x: pos.x,
+          y: pos.y,
+          title,
+          description: actionData.description || '',
+          status: NodeStatus.ToDo,
+          width: NODE_WIDTH,
+          height: NODE_HEIGHT,
+          tags: actionData.tags || [],
+          iconId: actionData.iconId || 'github',
+          githubIssueUrl: actionData.githubIssueUrl || undefined,
+        };
+        workingNodes.push(newNode);
+        newNodes.push(newNode);
+        newlyCreatedTitles.set(lowerTitle, now);
+      } else if (actionData.action === 'CREATE_SUBTASKS') {
+        const parentNode = workingNodes.find(node =>
           node.title.toLowerCase() === actionData.parentNodeTitle?.toLowerCase()
         );
 
         if (parentNode && actionData.subtasks) {
-          for (const subtask of actionData.subtasks) {
-            const subtaskNode = handleAddSubtaskNode(
-              parentNode.id,
-              subtask.title || 'Untitled Subtask',
-              projectIdForAction,
-              subtask.description || '',
-              subtask.tags || [],
-              subtask.iconId || 'github',
-              subtask.githubIssueUrl
-            );
+          const existingChildren = workingEdges
+            .filter(edge => edge.sourceId === parentNode.id)
+            .map(edge => workingNodes.find(n => n.id === edge.targetId))
+            .filter((n): n is NodeData => Boolean(n));
 
-            if (subtaskNode) {
-              console.log('[applyAiActions] Successfully created subtask:', subtaskNode.id);
-              actionsProcessed = true;
-            }
+          const startX = parentNode.x + (parentNode.width || NODE_WIDTH) + GRID_SIZE * 2.5;
+          let nextY = existingChildren.length > 0
+            ? Math.max(...existingChildren.map(n => n.y + (n.height || NODE_HEIGHT))) + GRID_SIZE * 1.5
+            : parentNode.y;
+
+          for (const subtask of actionData.subtasks) {
+            const newSubtask: NodeData = {
+              id: generateId('subtask'),
+              x: Math.round(startX / GRID_SIZE) * GRID_SIZE,
+              y: Math.round(nextY / GRID_SIZE) * GRID_SIZE,
+              title: subtask.title || 'Untitled Subtask',
+              description: subtask.description || '',
+              status: NodeStatus.ToDo,
+              width: NODE_WIDTH,
+              height: NODE_HEIGHT,
+              tags: subtask.tags || [],
+              iconId: subtask.iconId || 'github',
+              githubIssueUrl: subtask.githubIssueUrl || undefined,
+            };
+            const newEdge: EdgeData = {
+              id: generateId('edge'),
+              sourceId: parentNode.id,
+              targetId: newSubtask.id,
+              sourceHandle: 'right',
+              targetHandle: 'left',
+            };
+            workingNodes.push(newSubtask);
+            workingEdges.push(newEdge);
+            newNodes.push(newSubtask);
+            newEdges.push(newEdge);
+            nextY += NODE_HEIGHT + GRID_SIZE * 1.5;
           }
         } else {
           console.warn('[applyAiActions] Parent node not found for subtasks:', actionData.parentNodeTitle);
@@ -1119,16 +1242,29 @@ const App: React.FC = () => {
       }
     }
 
+    const actionsProcessed = newNodes.length > 0 || newEdges.length > 0;
     if (actionsProcessed) {
+      if (newNodes.length > 0) {
+        setNodesInternal(prev => [...prev, ...newNodes]);
+        setSelectedNodeIdsInternal([newNodes[newNodes.length - 1].id]);
+        setSelectedEdgeIdInternal(null);
+      }
+      if (newEdges.length > 0) {
+        setEdgesInternal(prev => [...prev, ...newEdges]);
+      }
+      if (newlyCreatedTitles.size > 0) {
+        setRecentlyCreatedNodes(prev => {
+          const next = new Map(prev);
+          newlyCreatedTitles.forEach((ts, title) => next.set(title, ts));
+          return next;
+        });
+      }
       commitHistory();
-      console.log('[applyAiActions] Actions processed successfully, history updated');
     }
 
     setProcessedAiMessageIds(prev => new Set([...prev, messageId]));
-    console.log('[applyAiActions] Message marked as processed:', messageId);
-
     return actionsProcessed;
-  }, [handleAddNodeFromAI, handleAddSubtaskNode, nodes, processedAiMessageIds, commitHistory]);
+  }, [recentlyCreatedNodes, processedAiMessageIds, commitHistory, setNodesInternal, setEdgesInternal, setSelectedNodeIdsInternal, setSelectedEdgeIdInternal]);
 
   const processAiResponseForAction = useCallback((aiFullText: string, projectIdForAction: string | null, messageId: string) => {
     if (!projectIdForAction) {
@@ -1141,14 +1277,14 @@ const App: React.FC = () => {
       return false;
     }
 
-    console.log('[processAiResponseForAction] Processing AI response for actions...');
-
     try {
       const actions = parseAiActionsFromResponse(aiFullText);
 
       if (requireAiApproval && actions.length > 0) {
-        setPendingAiActions(prev => [...prev, { id: messageId, projectId: projectIdForAction, actions }]);
-        setProcessedAiMessageIds(prev => new Set([...prev, messageId]));
+        setPendingAiActions(prev => {
+          if (prev.some(item => item.id === messageId)) return prev;
+          return [...prev, { id: messageId, projectId: projectIdForAction, actions }];
+        });
         pushToast('info', 'AI actions pending approval', 'Review and apply in Settings.');
         return false;
       }
@@ -1274,11 +1410,14 @@ const App: React.FC = () => {
   const applyPendingAiActions = useCallback((pendingId: string) => {
     const pending = pendingAiActions.find(item => item.id === pendingId);
     if (!pending) return;
-    const applied = applyAiActions(pending.actions, pending.projectId, pending.id);
-    if (applied) {
-      setPendingAiActions(prev => prev.filter(item => item.id !== pendingId));
-    }
+    applyAiActions(pending.actions, pending.projectId, pending.id);
+    setPendingAiActions(prev => prev.filter(item => item.id !== pendingId));
   }, [pendingAiActions, applyAiActions]);
+
+  const dismissPendingAiActions = useCallback((pendingId: string) => {
+    setPendingAiActions(prev => prev.filter(item => item.id !== pendingId));
+    setProcessedAiMessageIds(prev => new Set([...prev, pendingId]));
+  }, []);
 
   const handleResetChat = useCallback(() => {
     if (!currentProjectId) return;
@@ -1299,8 +1438,9 @@ const App: React.FC = () => {
   const selectedNodeDetails = primarySelectedNodeId ? nodes.find(n => n.id === primarySelectedNodeId) : null;
   
   const handleInteractionEnd = useCallback(() => {
-    // TODO: Implement
-  }, []);
+    if (!currentProjectId) return;
+    commitHistory();
+  }, [currentProjectId, commitHistory]);
 
   const handleUndo = useCallback(() => {
     if (!currentProjectId) return;
@@ -1341,9 +1481,26 @@ const App: React.FC = () => {
     setCurrentUser(user);
   }, []);
 
-  const handleLogout = useCallback(() => {
+  const handleLogout = useCallback(async () => {
+    if (authState?.isAuthenticated) {
+      await authState.handleLogout();
+    } else if (isAuthenticated) {
+      await authService.logout();
+    }
+    projectRepository.clearUser();
+    setIsAuthenticated(false);
     setCurrentUser(null);
-  }, []);
+    setBackendProjects([]);
+    backendProjectsRef.current = [];
+  }, [authState, isAuthenticated]);
+
+  const handleGitHubOAuthLogin = useCallback(() => {
+    if (authState) {
+      authState.handleLogin();
+    } else {
+      authService.startGitHubAuth();
+    }
+  }, [authState]);
 
   const handleCreateProject = useCallback(async (projectName: string) => {
     if (!projectName.trim()) return;
@@ -1352,10 +1509,9 @@ const App: React.FC = () => {
       let newProject: LegacyProject;
       
       if (isAuthenticated && isOnline) {
-        // Create project in backend
+        // Create project in backend (omit empty github_repo_url)
         const backendProject = await projectService.createProject({
           name: projectName.trim(),
-          github_repo_url: '',
           team_member_usernames: []
         });
         
@@ -1463,12 +1619,19 @@ const App: React.FC = () => {
 
     if (isAuthenticated && isOnline && backendProjects.find(p => p.id === projectId)) {
       try {
-        const payload = {
-          name: updates.name,
-          github_repo_url: updates.githubRepoUrl,
-          team_member_usernames: updates.teamMemberUsernames,
-          team_members: updates.teamMembers,
+        const existingProject = projects.find(p => p.id === projectId);
+        const payload: Record<string, any> = {
+          name: updates.name ?? existingProject?.name,
         };
+        if (updates.githubRepoUrl !== undefined) {
+          payload.github_repo_url = updates.githubRepoUrl.trim();
+        }
+        if (updates.teamMembers !== undefined) {
+          payload.team_members = updates.teamMembers;
+        }
+        if (updates.teamMemberUsernames !== undefined) {
+          payload.team_member_usernames = updates.teamMemberUsernames;
+        }
         const updated = await projectService.updateProject(projectId, payload);
         setBackendProjects(prev => prev.map(p => p.id === projectId ? updated : p));
       } catch (error) {
@@ -1476,7 +1639,7 @@ const App: React.FC = () => {
         pushToast('error', 'Update failed', 'Unable to update the project on the server.');
       }
     }
-  }, [isAuthenticated, isOnline, backendProjects, pushToast]);
+  }, [isAuthenticated, isOnline, backendProjects, projects, pushToast]);
 
   const currentProject = projects.find(p => p.id === currentProjectId);
   const currentProjectName = currentProject?.name || "";
@@ -1684,6 +1847,7 @@ const App: React.FC = () => {
                         onUpdateNode={handleUpdateNode}
                         onDeleteNode={handleDeleteNode}
                         onAddSubtaskNode={(parentId, title) => handleAddSubtaskNode(parentId, title, currentProjectId, `Subtask of selected parent.`)} 
+                        onAddSubtaskNodes={(parentId, titles) => handleAddSubtaskNodes(parentId, titles, `Subtask of selected parent.`)}
                         currentProjectGitHubRepoUrl={currentProject?.githubRepoUrl} 
                     />
                 </div>
@@ -1703,6 +1867,8 @@ const App: React.FC = () => {
           isOpen={isSettingsPanelOpen} 
           onClose={toggleSettingsPanel}
           currentUser={currentUser}
+          isBackendAuthenticated={isAuthenticated}
+          onGitHubOAuthLogin={handleGitHubOAuthLogin}
           onLogin={handleLogin}
           onLogout={handleLogout}
           projects={projects}
@@ -1718,6 +1884,7 @@ const App: React.FC = () => {
           onToggleAiApproval={setRequireAiApproval}
           pendingAiActions={pendingAiActions}
           onApplyPendingAiAction={applyPendingAiActions}
+          onDismissPendingAiAction={dismissPendingAiActions}
         />
       }
       contextMenu={

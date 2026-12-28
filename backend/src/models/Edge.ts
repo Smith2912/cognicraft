@@ -33,7 +33,8 @@ Edge.init({
     references: {
       model: Project,
       key: 'id'
-    }
+    },
+    onDelete: 'CASCADE'
   },
   source_node_id: {
     type: DataTypes.UUID,
@@ -41,7 +42,8 @@ Edge.init({
     references: {
       model: Node,
       key: 'id'
-    }
+    },
+    onDelete: 'CASCADE'
   },
   target_node_id: {
     type: DataTypes.UUID,
@@ -49,7 +51,8 @@ Edge.init({
     references: {
       model: Node,
       key: 'id'
-    }
+    },
+    onDelete: 'CASCADE'
   },
   source_handle: {
     type: DataTypes.ENUM('top', 'bottom', 'left', 'right'),

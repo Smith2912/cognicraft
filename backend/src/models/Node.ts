@@ -19,8 +19,9 @@ export class Node extends Model<InferAttributes<Node>, InferCreationAttributes<N
   declare y_position: number;
   declare width: CreationOptional<number>;
   declare height: CreationOptional<number>;
+  declare tags: CreationOptional<string[]>;
   declare icon_id: CreationOptional<string>;
-  declare github_issue_url: CreationOptional<string>;
+  declare github_issue_url: CreationOptional<string | null>;
   declare created_at: CreationOptional<Date>;
   declare updated_at: CreationOptional<Date>;
 
@@ -40,7 +41,8 @@ Node.init({
     references: {
       model: Project,
       key: 'id'
-    }
+    },
+    onDelete: 'CASCADE'
   },
   title: {
     type: DataTypes.TEXT,
@@ -77,6 +79,11 @@ Node.init({
     allowNull: true,
     defaultValue: 150
   },
+  tags: {
+    type: DataTypes.JSONB,
+    allowNull: false,
+    defaultValue: []
+  },
   icon_id: {
     type: DataTypes.STRING,
     allowNull: true,
@@ -86,7 +93,18 @@ Node.init({
     type: DataTypes.STRING,
     allowNull: true,
     validate: {
-      isUrl: true
+      isHttpUrl(value: string | null | undefined) {
+        if (value === null || value === undefined) return;
+        let parsed: URL;
+        try {
+          parsed = new URL(value);
+        } catch {
+          throw new Error('GitHub issue URL must be a valid http or https URL');
+        }
+        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+          throw new Error('GitHub issue URL must use http or https');
+        }
+      }
     }
   },
   created_at: {

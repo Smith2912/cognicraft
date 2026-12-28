@@ -1,6 +1,8 @@
 // Core API infrastructure
 export * from './config.js';
 export * from './apiClient.js';
+export * from './id.js';
+export * from './urlUtils.js';
 
 // Authentication
 export * from './authService.js';

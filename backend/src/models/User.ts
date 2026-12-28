@@ -55,8 +55,8 @@ User.init({
     allowNull: false,
     unique: true,
     validate: {
-      len: [3, 50],
-      isAlphanumeric: true
+      len: [1, 50],
+      is: /^[a-zA-Z0-9](?:[a-zA-Z0-9_-]{0,48}[a-zA-Z0-9])?$/
     }
   },
   email: {
@@ -111,7 +111,15 @@ User.init({
   modelName: 'User',
   tableName: 'users',
   timestamps: true,
-  underscored: true
+  underscored: true,
+  defaultScope: {
+    attributes: { exclude: ['password_hash'] }
+  },
+  scopes: {
+    withSecrets: {
+      attributes: { include: ['password_hash'] }
+    }
+  }
 });
 
 export default User; 

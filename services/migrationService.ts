@@ -1,6 +1,9 @@
 import { authService } from './authService.js';
 import { projectService } from './projectService.js';
+import { projectRepository } from './projectRepository.js';
 import { APP_CONFIG } from './config.js';
+import { generateUuid, isUuid } from './id.js';
+import type { NodeData, EdgeData } from '../types.js';
 
 export interface MigrationStatus {
   needsMigration: boolean;
@@ -12,11 +15,47 @@ export interface MigrationStatus {
 export interface MigrationResult {
   success: boolean;
   migratedProjects: number;
+  migratedProjectIds: string[];
   errors: string[];
   details: string;
 }
 
+interface LocalProjectEntry {
+  id: string;
+  name: string;
+  githubRepoUrl?: string;
+  nodes: NodeData[];
+  edges: EdgeData[];
+}
+
+const normalizeCanvasForBackend = (nodes: NodeData[], edges: EdgeData[]): { nodes: NodeData[]; edges: EdgeData[] } => {
+  const idMap = new Map<string, string>();
+  const remappedNodes = nodes.map((node) => {
+    const newId = isUuid(node.id) ? node.id : generateUuid();
+    idMap.set(node.id, newId);
+    return { ...node, id: newId };
+  });
+
+  const remappedEdges = edges
+    .map((edge) => {
+      const sourceId = idMap.get(edge.sourceId);
+      const targetId = idMap.get(edge.targetId);
+      if (!sourceId || !targetId) return null;
+      return {
+        ...edge,
+        id: isUuid(edge.id) ? edge.id : generateUuid(),
+        sourceId,
+        targetId,
+      };
+    })
+    .filter((edge): edge is EdgeData => edge !== null);
+
+  return { nodes: remappedNodes, edges: remappedEdges };
+};
+
 class MigrationService {
+  private lastMigratedIds: string[] = [];
+
   // Check if migration is needed
   public checkMigrationStatus(): MigrationStatus {
     return {
@@ -30,8 +69,8 @@ class MigrationService {
   // Determine if migration is needed
   private needsMigration(): boolean {
     return (
-      authService.hasLocalStorageData() && 
-      authService.isAuthenticated() && 
+      authService.hasLocalStorageData() &&
+      authService.isAuthenticated() &&
       !authService.isMigrationComplete()
     );
   }
@@ -39,11 +78,12 @@ class MigrationService {
   // Perform the migration
   public async performMigration(): Promise<MigrationResult> {
     const status = this.checkMigrationStatus();
-    
+
     if (!status.isAuthenticated) {
       return {
         success: false,
         migratedProjects: 0,
+        migratedProjectIds: [],
         errors: ['User must be authenticated to perform migration'],
         details: 'Please log in with GitHub first',
       };
@@ -53,6 +93,7 @@ class MigrationService {
       return {
         success: true,
         migratedProjects: 0,
+        migratedProjectIds: [],
         errors: [],
         details: 'No local data to migrate',
       };
@@ -62,46 +103,37 @@ class MigrationService {
       return {
         success: true,
         migratedProjects: 0,
+        migratedProjectIds: [],
         errors: [],
         details: 'Migration already completed',
       };
     }
 
     try {
-      console.log('🔄 Starting localStorage migration...');
-      
-      // Get local data
-      const localData = this.extractLocalStorageData();
-      console.log(`📊 Found ${localData.projects.length} projects to migrate`);
-
+      const localProjects = this.extractLocalStorageProjects();
       const errors: string[] = [];
+      const migratedIds: string[] = [];
       let migratedCount = 0;
 
-      // Migrate each project
-      for (const project of localData.projects) {
+      for (const project of localProjects) {
         try {
-          console.log(`📁 Migrating project: ${project.name}`);
-          
-          // Create project
           const newProject = await projectService.createProject({
             name: project.name,
-            github_repo_url: project.githubRepo || undefined,
+            github_repo_url: project.githubRepoUrl?.trim() || undefined,
           });
 
-          // Migrate canvas data if exists
           if (project.nodes.length > 0 || project.edges.length > 0) {
+            const normalized = normalizeCanvasForBackend(project.nodes, project.edges);
             await projectService.saveCanvasState(newProject.id, {
-              nodes: project.nodes,
-              edges: project.edges,
+              nodes: normalized.nodes,
+              edges: normalized.edges,
               selected_node_ids: [],
               selected_edge_id: undefined,
             });
-            console.log(`📝 Migrated ${project.nodes.length} nodes and ${project.edges.length} edges`);
           }
 
+          migratedIds.push(project.id);
           migratedCount++;
-          console.log(`✅ Successfully migrated project: ${project.name}`);
-          
         } catch (error) {
           const errorMsg = `Failed to migrate project "${project.name}": ${error}`;
           console.error(`❌ ${errorMsg}`);
@@ -109,66 +141,93 @@ class MigrationService {
         }
       }
 
-      // Mark migration as complete if we had some success
-      if (migratedCount > 0 || localData.projects.length === 0) {
+      this.lastMigratedIds = migratedIds;
+
+      if (migratedCount > 0 || localProjects.length === 0) {
         authService.setMigrationComplete();
-        console.log('✨ Migration completed successfully');
       }
 
       return {
         success: errors.length === 0,
         migratedProjects: migratedCount,
+        migratedProjectIds: migratedIds,
         errors,
-        details: `Migrated ${migratedCount} of ${localData.projects.length} projects`,
+        details: `Migrated ${migratedCount} of ${localProjects.length} projects`,
       };
-
     } catch (error) {
       console.error('❌ Migration failed:', error);
       return {
         success: false,
         migratedProjects: 0,
+        migratedProjectIds: [],
         errors: [`Migration failed: ${error}`],
         details: 'An unexpected error occurred during migration',
       };
     }
   }
 
-  // Extract data from localStorage
-  private extractLocalStorageData(): { projects: any[]; currentProject: string | null } {
-    try {
-      const projectsData = localStorage.getItem('cognicraft_projects');
-      const currentProject = localStorage.getItem('cognicraft_currentProject');
-      
-      const projects = projectsData ? JSON.parse(projectsData) : [];
-      
-      return {
-        projects: Array.isArray(projects) ? projects : [],
-        currentProject,
-      };
-    } catch (error) {
-      console.error('Error extracting localStorage data:', error);
-      return { projects: [], currentProject: null };
+  // Extract projects from both current (plannerProjects) and legacy (cognicraft_projects) keys
+  private extractLocalStorageProjects(): LocalProjectEntry[] {
+    const entries: LocalProjectEntry[] = [];
+
+    const plannerProjects = projectRepository.loadProjects();
+    for (const project of plannerProjects) {
+      const snapshot = projectRepository.loadProjectSnapshot(project.id);
+      entries.push({
+        id: project.id,
+        name: project.name,
+        githubRepoUrl: project.githubRepoUrl,
+        nodes: snapshot.nodes,
+        edges: snapshot.edges,
+      });
     }
+
+    const legacyRaw = localStorage.getItem('cognicraft_projects');
+    if (legacyRaw) {
+      try {
+        const legacyProjects = JSON.parse(legacyRaw);
+        if (Array.isArray(legacyProjects)) {
+          for (const project of legacyProjects) {
+            if (!project || !project.name) continue;
+            entries.push({
+              id: project.id || generateUuid(),
+              name: project.name,
+              githubRepoUrl: project.githubRepo || project.githubRepoUrl,
+              nodes: Array.isArray(project.nodes) ? project.nodes : [],
+              edges: Array.isArray(project.edges) ? project.edges : [],
+            });
+          }
+        }
+      } catch (error) {
+        console.error('Error parsing legacy cognicraft_projects:', error);
+      }
+    }
+
+    return entries;
   }
 
-  // Clean up localStorage after successful migration
-  public cleanupLocalStorage(): void {
+  // Clean up migrated localStorage project keys without touching active auth/user keys
+  public cleanupLocalStorage(projectIds: string[] = this.lastMigratedIds): void {
     try {
+      projectIds.forEach((id) => {
+        projectRepository.deleteProjectData(id);
+      });
+
       const keysToRemove = [
+        'plannerProjects',
+        'plannerCurrentProjectId',
         'cognicraft_projects',
         'cognicraft_currentProject',
         'cognicraft_nodes',
         'cognicraft_edges',
         'cognicraft_chat',
         'cognicraft_history',
-        'cognicraft_user', // Old user data
       ];
 
-      keysToRemove.forEach(key => {
+      keysToRemove.forEach((key) => {
         localStorage.removeItem(key);
       });
-
-      console.log('🧹 Cleaned up localStorage data');
+      this.lastMigratedIds = [];
     } catch (error) {
       console.error('Error cleaning up localStorage:', error);
     }
@@ -184,22 +243,22 @@ class MigrationService {
     if (!status.hasLocalData && status.isAuthenticated) {
       return "You're all set! No local data to migrate.";
     }
-    
+
     if (!status.isAuthenticated && status.hasLocalData) {
-      return "Please log in with GitHub to migrate your local projects to the cloud.";
+      return 'Please log in with GitHub to migrate your local projects to the cloud.';
     }
-    
+
     if (status.needsMigration) {
-      return "We found local projects that can be migrated to your account. Would you like to migrate them now?";
+      return 'We found local projects that can be migrated to your account. Would you like to migrate them now?';
     }
-    
+
     if (status.migrationComplete) {
-      return "Migration completed! Your projects are now stored in the cloud.";
+      return 'Migration completed! Your projects are now stored in the cloud.';
     }
-    
-    return "Ready to start using CogniCraft!";
+
+    return 'Ready to start using CogniCraft!';
   }
 }
 
 // Export singleton instance
-export const migrationService = new MigrationService(); 
+export const migrationService = new MigrationService();

@@ -3,14 +3,16 @@ import React, { useState, useEffect, useCallback } from 'react';
 import { NodeData, NodeStatus } from '../types';
 import { getAiProvider } from '../services/aiProvider';
 import { buildNodeDescriptionPrompt, buildSubtaskPrompt } from '../services/aiPrompts';
-import { SparklesIcon, TrashIcon, PlusIcon, ICON_MAP, LinkIcon } from './icons';
+import { SparklesIcon, TrashIcon, PlusIcon, ICON_MAP } from './icons';
+import { isSafeHttpUrl, isValidGitHubIssueUrl as checkValidGitHubIssueUrl } from '../services/urlUtils';
 
 interface NodeEditorSidebarProps {
   node: NodeData | null;
   onUpdateNode: (updatedNode: NodeData) => void;
   onDeleteNode: (nodeId: string) => void;
   onAddSubtaskNode: (parentNodeId: string, subtaskTitle: string) => void;
-  currentProjectGitHubRepoUrl?: string; // Added prop
+  onAddSubtaskNodes?: (parentNodeId: string, subtaskTitles: string[]) => void;
+  currentProjectGitHubRepoUrl?: string;
 }
 
 const PREDEFINED_TAGS = [
@@ -29,7 +31,7 @@ const PREDEFINED_TAGS = [
 ];
 
 
-const NodeEditorSidebar = ({ node, onUpdateNode, onDeleteNode, onAddSubtaskNode, currentProjectGitHubRepoUrl }: NodeEditorSidebarProps): JSX.Element | null => {
+const NodeEditorSidebar = ({ node, onUpdateNode, onDeleteNode, onAddSubtaskNode, onAddSubtaskNodes, currentProjectGitHubRepoUrl }: NodeEditorSidebarProps): React.JSX.Element | null => {
   const [title, setTitle] = useState('');
   const [description, setDescription] = useState('');
   const [status, setStatus] = useState<NodeStatus>(NodeStatus.ToDo);
@@ -140,9 +142,13 @@ const NodeEditorSidebar = ({ node, onUpdateNode, onDeleteNode, onAddSubtaskNode,
       const generatedSubtasksText = await aiProvider.generateText(prompt);
       if (!generatedSubtasksText.startsWith("Error:")) {
         const subtaskTitles = generatedSubtasksText.split('\n').map(s => s.trim()).filter(s => s.length > 0);
-        subtaskTitles.forEach(subTitle => {
-          onAddSubtaskNode(node.id, subTitle); 
-        });
+        if (onAddSubtaskNodes) {
+          onAddSubtaskNodes(node.id, subtaskTitles);
+        } else {
+          subtaskTitles.forEach(subTitle => {
+            onAddSubtaskNode(node.id, subTitle);
+          });
+        }
       } else {
         console.error(generatedSubtasksText);
         alert(generatedSubtasksText);
@@ -156,16 +162,17 @@ const NodeEditorSidebar = ({ node, onUpdateNode, onDeleteNode, onAddSubtaskNode,
   };
 
   const handleCreateGitHubIssue = () => {
-    if (!node || !currentProjectGitHubRepoUrl || !node.title) return;
-    
-    const repoUrl = currentProjectGitHubRepoUrl.endsWith('/') 
-      ? currentProjectGitHubRepoUrl 
+    const trimmedTitle = title.trim();
+    if (!node || !currentProjectGitHubRepoUrl || !trimmedTitle || !isSafeHttpUrl(currentProjectGitHubRepoUrl)) return;
+
+    const repoUrl = currentProjectGitHubRepoUrl.endsWith('/')
+      ? currentProjectGitHubRepoUrl
       : currentProjectGitHubRepoUrl + '/';
 
-    const issueTitle = encodeURIComponent(node.title);
-    const issueBody = encodeURIComponent(node.description || `Task details for: ${node.title}`);
+    const issueTitle = encodeURIComponent(trimmedTitle);
+    const issueBody = encodeURIComponent(description || `Task details for: ${trimmedTitle}`);
     const newIssueUrl = `${repoUrl}issues/new?title=${issueTitle}&body=${issueBody}`;
-    window.open(newIssueUrl, '_blank');
+    window.open(newIssueUrl, '_blank', 'noopener,noreferrer');
   };
 
 
@@ -180,7 +187,8 @@ const NodeEditorSidebar = ({ node, onUpdateNode, onDeleteNode, onAddSubtaskNode,
     );
   }
 
-  const isValidGitHubIssueUrl = githubIssueUrl.trim().startsWith('https://github.com/') && githubIssueUrl.includes('/issues/');
+  const isValidGitHubIssueUrl = checkValidGitHubIssueUrl(githubIssueUrl);
+  const hasSafeRepoUrl = isSafeHttpUrl(currentProjectGitHubRepoUrl);
 
   return (
     <aside className="bg-dark-surface p-6 h-full overflow-y-auto flex flex-col shadow-lg text-dark-text-primary">
@@ -224,8 +232,13 @@ const NodeEditorSidebar = ({ node, onUpdateNode, onDeleteNode, onAddSubtaskNode,
           <select
             id="node-status"
             value={status}
-            onChange={(e) => setStatus(e.target.value as NodeStatus)}
-            onBlur={handleSave}
+            onChange={(e) => {
+              const nextStatus = e.target.value as NodeStatus;
+              setStatus(nextStatus);
+              if (node) {
+                onUpdateNode({ ...node, title, description, status: nextStatus, tags, iconId: selectedIconId, githubIssueUrl: githubIssueUrl.trim() });
+              }
+            }}
             className="w-full p-2.5 bg-dark-card border border-dark-border rounded-md shadow-sm focus:ring-dark-accent focus:border-dark-accent text-sm"
           >
             {Object.values(NodeStatus).map(s => (
@@ -276,9 +289,9 @@ const NodeEditorSidebar = ({ node, onUpdateNode, onDeleteNode, onAddSubtaskNode,
           )}
           <button
             onClick={handleCreateGitHubIssue}
-            disabled={!currentProjectGitHubRepoUrl || !node.title}
+            disabled={!hasSafeRepoUrl || !title.trim()}
             className="mt-2 w-full flex items-center justify-center px-4 py-2 border border-gray-600 text-sm font-medium rounded-md shadow-sm text-dark-text-primary bg-gray-700 hover:bg-gray-600 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-offset-dark-surface focus:ring-gray-500 disabled:opacity-60 transition-colors duration-150"
-            title={!currentProjectGitHubRepoUrl ? "Link project to a GitHub repo in Settings first" : !node.title ? "Node needs a title to create an issue" : "Create Issue on GitHub"}
+            title={!hasSafeRepoUrl ? "Link project to a valid GitHub repo URL in Settings first" : !title.trim() ? "Node needs a title to create an issue" : "Create Issue on GitHub"}
           >
             <PlusIcon className="w-4 h-4 mr-2" />
             Create Issue on GitHub

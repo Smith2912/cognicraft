@@ -63,12 +63,29 @@ class ProjectRepository {
       }
     };
 
-    const nodes = safeParse<NodeData[]>(nodesKey, []).filter(Boolean);
-    const edges = safeParse<EdgeData[]>(edgesKey, []).filter(Boolean);
-    const chatMessages = safeParse<UiChatMessage[]>(chatKey, []).filter(Boolean);
-    const selectedNodeIds = safeParse<string[]>(selectedNodesKey, []).filter(Boolean);
-    const selectedEdgeId = safeParse<string | null>(selectedEdgeKey, null);
-    const history = safeParse<HistoryState[]>(historyKey, []).filter(Boolean);
+    const safeParseArray = <T>(key: string, fallback: T[]): T[] => {
+      const raw = localStorage.getItem(key);
+      if (!raw) return fallback;
+      try {
+        const parsed = JSON.parse(raw);
+        if (!Array.isArray(parsed)) {
+          corruptKeys.push(key);
+          return fallback;
+        }
+        return parsed.filter(Boolean) as T[];
+      } catch {
+        corruptKeys.push(key);
+        return fallback;
+      }
+    };
+
+    const nodes = safeParseArray<NodeData>(nodesKey, []);
+    const edges = safeParseArray<EdgeData>(edgesKey, []);
+    const chatMessages = safeParseArray<UiChatMessage>(chatKey, []);
+    const selectedNodeIds = safeParseArray<string>(selectedNodesKey, []);
+    const selectedEdgeParsed = safeParse<string | null>(selectedEdgeKey, null);
+    const selectedEdgeId = typeof selectedEdgeParsed === 'string' ? selectedEdgeParsed : null;
+    const history = safeParseArray<HistoryState>(historyKey, []);
     const historyIndexRaw = localStorage.getItem(historyIndexKey);
     const parsedIndex = historyIndexRaw ? parseInt(historyIndexRaw, 10) : history.length - 1;
     const historyIndex = Number.isFinite(parsedIndex) ? parsedIndex : history.length - 1;
@@ -86,12 +103,14 @@ class ProjectRepository {
     };
   }
 
-  private hashSnapshot(snapshot: ProjectSnapshot): string {
+  public hashSnapshot(snapshot: ProjectSnapshot): string {
     return JSON.stringify({
       nodes: snapshot.nodes,
       edges: snapshot.edges,
+      chatMessages: snapshot.chatMessages,
       selectedNodeIds: snapshot.selectedNodeIds,
       selectedEdgeId: snapshot.selectedEdgeId,
+      historyLength: snapshot.history.length,
       historyIndex: snapshot.historyIndex,
     });
   }
@@ -202,7 +221,7 @@ class ProjectRepository {
           selected_edge_id: pendingCanvas.selectedEdgeId ?? undefined,
         }).then(() => {
           this.lastBackendHash.set(projectId, this.hashCanvas(pendingCanvas));
-        }).catch(error => {
+        }).catch((error) => {
           console.error('[ProjectRepository] Failed to flush backend canvas:', error);
         });
       }
@@ -221,7 +240,7 @@ class ProjectRepository {
       'plannerHistoryIndex',
     ];
 
-    keysToRemove.forEach(baseKey => {
+    keysToRemove.forEach((baseKey) => {
       localStorage.removeItem(this.getProjectScopedKey(baseKey, projectId));
     });
 
@@ -236,7 +255,8 @@ class ProjectRepository {
     if (!saved) return [];
 
     try {
-      return JSON.parse(saved);
+      const parsed = JSON.parse(saved);
+      return Array.isArray(parsed) ? parsed.filter(Boolean) : [];
     } catch (error) {
       console.error('[ProjectRepository] Failed to parse stored projects:', error);
       return [];
@@ -268,6 +288,10 @@ class ProjectRepository {
 
   public saveUser(user: LegacyUser): void {
     localStorage.setItem('plannerUser', JSON.stringify(user));
+  }
+
+  public clearUser(): void {
+    localStorage.removeItem('plannerUser');
   }
 }
 

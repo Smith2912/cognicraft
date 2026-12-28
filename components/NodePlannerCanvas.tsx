@@ -5,9 +5,10 @@ import {
     NODE_WIDTH, NODE_HEIGHT,
     INITIAL_VIEWBOX_WIDTH, INITIAL_VIEWBOX_HEIGHT,
     MIN_SCALE, MAX_SCALE, ZOOM_SENSITIVITY, PAN_SENSITIVITY,
-    MIN_NODE_WIDTH, MIN_NODE_HEIGHT, RESIZE_HANDLE_SIZE,
+    MIN_NODE_WIDTH, MIN_NODE_HEIGHT,
     GRID_SIZE, COLORS
 } from '../constants';
+import { generateUuid } from '../services/id';
 import NodeItem from './NodeItem';
 import EdgeItem from './EdgeItem';
 
@@ -35,7 +36,7 @@ interface NodePlannerCanvasProps {
   onEdgeContextMenu?: (clientX: number, clientY: number, edgeId: string) => void;
 }
 
-const generateId = (prefix: string = 'id'): string => `${prefix}-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
+const generateEdgeId = (): string => generateUuid();
 
 const NodePlannerCanvas = forwardRef<NodePlannerCanvasHandle, NodePlannerCanvasProps>(({
   nodes,
@@ -67,6 +68,9 @@ const NodePlannerCanvas = forwardRef<NodePlannerCanvasHandle, NodePlannerCanvasP
   const [draggingNodesInfo, setDraggingNodesInfo] = useState<Array<{ nodeId: string; offsetX: number; offsetY: number; initialX: number; initialY: number }> | null>(null);
   const [resizingNodeInfo, setResizingNodeInfo] = useState<{ nodeId: string; initialWidth: number; initialHeight: number; startX: number; startY: number; nodeStartX: number; nodeStartY: number } | null>(null);
   const [selectionRect, setSelectionRect] = useState<{ clientStartX: number; clientStartY: number; startX: number; startY: number; currentX: number; currentY: number } | null>(null);
+  const dragStartClientPosRef = useRef<Point | null>(null);
+  const didDragRef = useRef(false);
+  const didResizeRef = useRef(false);
 
 
   const getMousePositionInSVG = useCallback((e: MouseEvent | React.MouseEvent): Point => {
@@ -208,20 +212,20 @@ const NodePlannerCanvas = forwardRef<NodePlannerCanvasHandle, NodePlannerCanvasP
       onInteractionEnd();
     }
 
-    if (e.button === 0 && !e.shiftKey && targetIsSvgBackground) {
-        const svgMousePos = getMousePositionInSVG(e);
-        setSelectionRect({ clientStartX: e.clientX, clientStartY: e.clientY, startX: svgMousePos.x, startY: svgMousePos.y, currentX: svgMousePos.x, currentY: svgMousePos.y });
-        if (selectedNodeIds.length > 0) {
-          setSelectedNodeIds([]);
-        }
-    } else if (e.button === 0 && e.shiftKey && targetIsSvgBackground) {
-        const svgMousePos = getMousePositionInSVG(e);
-        setSelectionRect({ clientStartX: e.clientX, clientStartY: e.clientY, startX: svgMousePos.x, startY: svgMousePos.y, currentX: svgMousePos.x, currentY: svgMousePos.y });
-    } else if ((e.button === 1 || (e.button === 0 && e.altKey)) && !resizingNodeInfo && targetIsSvgBackground) {
+    if ((e.button === 1 || (e.button === 0 && e.altKey)) && !resizingNodeInfo && targetIsSvgBackground) {
       e.preventDefault();
       setIsPanning(true);
       setLastMousePosition({ x: e.clientX, y: e.clientY });
       if (svgRef.current) svgRef.current.classList.add('grabbing');
+    } else if (e.button === 0 && !e.shiftKey && targetIsSvgBackground) {
+      const svgMousePos = getMousePositionInSVG(e);
+      setSelectionRect({ clientStartX: e.clientX, clientStartY: e.clientY, startX: svgMousePos.x, startY: svgMousePos.y, currentX: svgMousePos.x, currentY: svgMousePos.y });
+      if (selectedNodeIds.length > 0) {
+        setSelectedNodeIds([]);
+      }
+    } else if (e.button === 0 && e.shiftKey && targetIsSvgBackground) {
+      const svgMousePos = getMousePositionInSVG(e);
+      setSelectionRect({ clientStartX: e.clientX, clientStartY: e.clientY, startX: svgMousePos.x, startY: svgMousePos.y, currentX: svgMousePos.x, currentY: svgMousePos.y });
     }
 
     if (connectingInfo && targetIsSvgBackground) {
@@ -257,7 +261,7 @@ const NodePlannerCanvas = forwardRef<NodePlannerCanvasHandle, NodePlannerCanvasP
       }
 
       const newEdge: EdgeData = {
-        id: generateId('edge'),
+        id: generateEdgeId(),
         sourceId: connectingInfo.sourceId,
         targetId: nodeId,
         sourceHandle: connectingInfo.sourceHandle,
@@ -277,25 +281,26 @@ const NodePlannerCanvas = forwardRef<NodePlannerCanvasHandle, NodePlannerCanvasP
     let selectionChanged = false;
 
     if (e.shiftKey) {
-        newSelectedIds = isSelected ? newSelectedIds.filter(id => id !== nodeId) : [...newSelectedIds, nodeId];
-        selectionChanged = JSON.stringify(newSelectedIds) !== JSON.stringify(selectedNodeIds);
+      newSelectedIds = isSelected ? newSelectedIds.filter(id => id !== nodeId) : [...newSelectedIds, nodeId];
+      selectionChanged = JSON.stringify(newSelectedIds) !== JSON.stringify(selectedNodeIds);
     } else if (!isSelected) {
-        newSelectedIds = [nodeId];
-        selectionChanged = true;
-    } else if (newSelectedIds.length > 1) {
-        newSelectedIds = [nodeId];
-        selectionChanged = true;
+      newSelectedIds = [nodeId];
+      selectionChanged = true;
     }
+    // When clicking an already-selected node in a multi-selection without Shift, keep the
+    // full selection so multi-node dragging works; handleNodeClick collapses on non-drag click.
 
     if (selectionChanged) {
-        setSelectedNodeIds(newSelectedIds);
-        if (selectedEdgeId !== null) setSelectedEdgeId(null);
+      setSelectedNodeIds(newSelectedIds);
+      if (selectedEdgeId !== null) setSelectedEdgeId(null);
     }
 
     const mousePos = getMousePositionInSVG(e);
     const nodesToDrag = nodes.filter(n => newSelectedIds.includes(n.id));
 
     if (nodesToDrag.length > 0 && e.button === 0 && !e.altKey) {
+      dragStartClientPosRef.current = { x: e.clientX, y: e.clientY };
+      didDragRef.current = false;
       setDraggingNodesInfo(
         nodesToDrag.map(n => ({
           nodeId: n.id,
@@ -315,11 +320,20 @@ const NodePlannerCanvas = forwardRef<NodePlannerCanvasHandle, NodePlannerCanvasP
     const currentMousePos = getMousePositionInSVG(e);
 
     if (isPanning && lastMousePosition) {
-      const dx = (e.clientX - lastMousePosition.x) * PAN_SENSITIVITY * (viewBox[2] / INITIAL_VIEWBOX_WIDTH);
-      const dy = (e.clientY - lastMousePosition.y) * PAN_SENSITIVITY * (viewBox[3] / INITIAL_VIEWBOX_HEIGHT);
+      const clientWidth = svgRef.current?.clientWidth || INITIAL_VIEWBOX_WIDTH;
+      const clientHeight = svgRef.current?.clientHeight || INITIAL_VIEWBOX_HEIGHT;
+      const dx = (e.clientX - lastMousePosition.x) * PAN_SENSITIVITY * (viewBox[2] / clientWidth);
+      const dy = (e.clientY - lastMousePosition.y) * PAN_SENSITIVITY * (viewBox[3] / clientHeight);
       setViewBox([viewBox[0] - dx, viewBox[1] - dy, viewBox[2], viewBox[3]]);
       setLastMousePosition({ x: e.clientX, y: e.clientY });
     } else if (draggingNodesInfo) {
+        if (dragStartClientPosRef.current) {
+          const movedX = Math.abs(e.clientX - dragStartClientPosRef.current.x);
+          const movedY = Math.abs(e.clientY - dragStartClientPosRef.current.y);
+          if (movedX > 3 || movedY > 3) {
+            didDragRef.current = true;
+          }
+        }
         setNodes(prevNodes =>
             prevNodes.map(n => {
               const dragInfo = draggingNodesInfo.find(info => info.nodeId === n.id);
@@ -336,6 +350,7 @@ const NodePlannerCanvas = forwardRef<NodePlannerCanvasHandle, NodePlannerCanvasP
             })
         );
     } else if (resizingNodeInfo) {
+        didResizeRef.current = true;
         const dx = currentMousePos.x - resizingNodeInfo.startX;
         const dy = currentMousePos.y - resizingNodeInfo.startY;
         setNodes(prevNodes =>
@@ -365,35 +380,40 @@ const NodePlannerCanvas = forwardRef<NodePlannerCanvasHandle, NodePlannerCanvasP
       if (svgRef.current) svgRef.current.classList.remove('grabbing');
     }
     if (draggingNodesInfo) {
-      setNodes(prevNodes =>
-        prevNodes.map(n => {
-          const dragInfo = draggingNodesInfo.find(info => info.nodeId === n.id);
-          if (dragInfo) {
-            const snappedX = Math.round(n.x / GRID_SIZE) * GRID_SIZE;
-            const snappedY = Math.round(n.y / GRID_SIZE) * GRID_SIZE;
-            return { ...n, x: snappedX, y: snappedY };
-          }
-          return n;
-        })
-      );
+      if (didDragRef.current) {
+        setNodes(prevNodes =>
+          prevNodes.map(n => {
+            const dragInfo = draggingNodesInfo.find(info => info.nodeId === n.id);
+            if (dragInfo) {
+              const snappedX = Math.round(n.x / GRID_SIZE) * GRID_SIZE;
+              const snappedY = Math.round(n.y / GRID_SIZE) * GRID_SIZE;
+              return { ...n, x: snappedX, y: snappedY };
+            }
+            return n;
+          })
+        );
+        interactionOccurred = true;
+      }
       setDraggingNodesInfo(null);
       if (svgRef.current) svgRef.current.classList.remove('grabbing');
-      interactionOccurred = true;
     }
     if (resizingNodeInfo) {
-       setNodes(prevNodes =>
-        prevNodes.map(n => {
-          if (n.id === resizingNodeInfo.nodeId) {
-            const snappedWidth = Math.max(MIN_NODE_WIDTH, Math.round((n.width || MIN_NODE_WIDTH) / GRID_SIZE) * GRID_SIZE);
-            const snappedHeight = Math.max(MIN_NODE_HEIGHT, Math.round((n.height || MIN_NODE_HEIGHT) / GRID_SIZE) * GRID_SIZE);
-            return { ...n, width: snappedWidth, height: snappedHeight };
-          }
-          return n;
-        })
-      );
+      if (didResizeRef.current) {
+        setNodes(prevNodes =>
+          prevNodes.map(n => {
+            if (n.id === resizingNodeInfo.nodeId) {
+              const snappedWidth = Math.max(MIN_NODE_WIDTH, Math.round((n.width || MIN_NODE_WIDTH) / GRID_SIZE) * GRID_SIZE);
+              const snappedHeight = Math.max(MIN_NODE_HEIGHT, Math.round((n.height || MIN_NODE_HEIGHT) / GRID_SIZE) * GRID_SIZE);
+              return { ...n, width: snappedWidth, height: snappedHeight };
+            }
+            return n;
+          })
+        );
+        interactionOccurred = true;
+      }
       setResizingNodeInfo(null);
+      didResizeRef.current = false;
       document.body.style.cursor = 'default';
-      interactionOccurred = true;
     }
     if (selectionRect) {
         const { startX, startY, currentX, currentY } = selectionRect;
@@ -445,11 +465,15 @@ const NodePlannerCanvas = forwardRef<NodePlannerCanvasHandle, NodePlannerCanvasP
     }
 
     const dragThreshold = 3;
-    const clientX = e.clientX;
-    const clientY = e.clientY;
-    const wasDrag = draggingNodesInfo || (lastMousePosition && (Math.abs(clientX - lastMousePosition.x) > dragThreshold || Math.abs(clientY - lastMousePosition.y) > dragThreshold));
+    const wasDrag = didDragRef.current || (
+      dragStartClientPosRef.current &&
+      (Math.abs(e.clientX - dragStartClientPosRef.current.x) > dragThreshold ||
+        Math.abs(e.clientY - dragStartClientPosRef.current.y) > dragThreshold)
+    );
+    didDragRef.current = false;
+    dragStartClientPosRef.current = null;
 
-    if (wasDrag && draggingNodesInfo) {
+    if (wasDrag) {
       return;
     }
 
@@ -480,7 +504,7 @@ const NodePlannerCanvas = forwardRef<NodePlannerCanvasHandle, NodePlannerCanvasP
         onInteractionEnd();
     }
 
-  }, [connectingInfo, selectedNodeIds, setSelectedNodeIds, setConnectingInfo, setSelectedEdgeId, selectedEdgeId, draggingNodesInfo, lastMousePosition, onInteractionEnd]);
+  }, [connectingInfo, selectedNodeIds, setSelectedNodeIds, setConnectingInfo, setSelectedEdgeId, selectedEdgeId, onInteractionEnd]);
 
   const handleConnectStart = useCallback((nodeId: string, handle: 'top' | 'bottom' | 'left' | 'right', shiftKey: boolean) => {
     const node = nodes.find(n => n.id === nodeId);
@@ -535,6 +559,7 @@ const NodePlannerCanvas = forwardRef<NodePlannerCanvasHandle, NodePlannerCanvasP
     }
 
     const mousePos = getMousePositionInSVG(e);
+    didResizeRef.current = false;
     setResizingNodeInfo({
       nodeId,
       initialWidth: nodeToResize.width || NODE_WIDTH,
@@ -646,7 +671,7 @@ const NodePlannerCanvas = forwardRef<NodePlannerCanvasHandle, NodePlannerCanvasP
         y={y}
         width={width}
         height={height}
-        className="fill-dark-accent fill-opacity-10 stroke-dark-accent stroke-opacity-50 stroke-1"
+        className="fill-dark-accent/10 stroke-dark-accent/50 stroke-1"
       />
     );
   };

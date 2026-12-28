@@ -42,7 +42,18 @@ Project.init({
     type: DataTypes.STRING,
     allowNull: true,
     validate: {
-      isUrl: true
+      isHttpUrl(value: string | null | undefined) {
+        if (value === null || value === undefined) return;
+        let parsed: URL;
+        try {
+          parsed = new URL(value);
+        } catch {
+          throw new Error('GitHub repository URL must be a valid http or https URL');
+        }
+        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+          throw new Error('GitHub repository URL must use http or https');
+        }
+      }
     }
   },
   team_member_usernames: {

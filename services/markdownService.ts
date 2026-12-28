@@ -19,7 +19,6 @@ const getNodeEmoji = (iconId?: string): string => {
 const getStatusMarkdown = (status: NodeStatus): string => {
   switch (status) {
     case NodeStatus.Done: return '[x]';
-    case NodeStatus.InProgress: return '[/]';
     default: return '[ ]';
   }
 };
@@ -165,6 +164,12 @@ Details for sections like Core Technologies, Data Models, API Endpoints, etc., s
     markdown += `(Placeholder: Describe the authentication mechanism (e.g., JWT, OAuth) and authorization rules (e.g., user roles, permissions). Create a node for this, e.g., "Authentication Strategy".)\n\n`;
   }
 
+  // Pre-identify Key Considerations node before rendering Section 5 so it is not duplicated
+  const considerationsNode = nodes.find(n => n.title.toLowerCase().includes('considerations') || n.title.toLowerCase().includes('future work'));
+  if (considerationsNode) {
+    specialNodeIds.add(considerationsNode.id);
+  }
+
   // --- Task Breakdown / Feature Implementation Plan ---
   markdown += `## 5. Task Breakdown / Feature Implementation Plan\n\n`;
   const renderedNodeIds = new Set<string>();
@@ -194,10 +199,8 @@ Details for sections like Core Technologies, Data Models, API Endpoints, etc., s
 
   // --- Key Considerations & Future Work ---
   markdown += `## 6. Key Considerations & Future Work\n`;
-  const considerationsNode = nodes.find(n => n.title.toLowerCase().includes('considerations') || n.title.toLowerCase().includes('future work'));
   if (considerationsNode) {
     markdown += `${considerationsNode.description}\n\n`;
-    specialNodeIds.add(considerationsNode.id);
   } else {
     markdown += `(Placeholder: List any non-obvious design choices, potential challenges, or ideas for future enhancements. Create a node for this, e.g., "Key Considerations".)\n\n`;
   }

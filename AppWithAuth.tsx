@@ -26,7 +26,7 @@ const AppWithAuth: React.FC = () => {
 
           {/* Main App (only render when not loading) */}
           {!authState.isLoading && (
-            <App />
+            <App authState={authState} />
           )}
         </>
       )}
@@ -34,4 +34,4 @@ const AppWithAuth: React.FC = () => {
   );
 };
 
-export default AppWithAuth; 
+export default AppWithAuth;

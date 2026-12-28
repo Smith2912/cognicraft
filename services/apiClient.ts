@@ -1,4 +1,4 @@
-import axios, { AxiosInstance, AxiosRequestConfig, AxiosResponse } from 'axios';
+import axios, { AxiosInstance, AxiosRequestConfig, AxiosResponse, InternalAxiosRequestConfig } from 'axios';
 import { API_CONFIG, APP_CONFIG } from './config.js';
 
 export interface ApiResponse<T = any> {
@@ -13,9 +13,20 @@ export interface ApiError {
   details?: any;
 }
 
+export interface ApiRequestConfig extends AxiosRequestConfig {
+  _silent?: boolean;
+  _retry?: boolean;
+}
+
+type RetryableRequestConfig = InternalAxiosRequestConfig & {
+  _silent?: boolean;
+  _retry?: boolean;
+};
+
 class ApiClient {
   private client: AxiosInstance;
   private errorHandler?: (error: ApiError) => void;
+  private refreshPromise: Promise<string | null> | null = null;
 
   constructor() {
     this.client = axios.create({
@@ -38,21 +49,72 @@ class ApiClient {
       (error) => Promise.reject(error)
     );
 
-    // Response interceptor for error handling
+    // Response interceptor for single-flight refresh & error handling
     this.client.interceptors.response.use(
       (response) => response,
-      (error) => {
-        if (error.response?.status === 401) {
-          // Token expired or invalid
+      async (error) => {
+        const originalRequest = error.config as RetryableRequestConfig | undefined;
+        const status = error.response?.status;
+        const url = originalRequest?.url || '';
+        const isAuthEndpoint =
+          url.includes('/auth/refresh') ||
+          url.includes('/auth/exchange') ||
+          url.includes('/auth/github');
+
+        if (status === 401 && originalRequest && !originalRequest._retry && !isAuthEndpoint && this.getRefreshToken()) {
+          originalRequest._retry = true;
+          const newAccessToken = await this.refreshAccessToken();
+          if (newAccessToken) {
+            originalRequest.headers.Authorization = `Bearer ${newAccessToken}`;
+            return this.client.request(originalRequest);
+          }
+        }
+
+        if (status === 401 && !isAuthEndpoint) {
           this.clearAuth();
         }
+
         const formatted = this.formatError(error);
-        if (this.errorHandler) {
+        if (this.errorHandler && !originalRequest?._silent) {
           this.errorHandler(formatted);
         }
         return Promise.reject(formatted);
       }
     );
+  }
+
+  private async refreshAccessToken(): Promise<string | null> {
+    if (this.refreshPromise) {
+      return this.refreshPromise;
+    }
+
+    const refreshToken = this.getRefreshToken();
+    if (!refreshToken) return null;
+
+    this.refreshPromise = axios
+      .post<{ token: string; refresh_token?: string }>(
+        `${API_CONFIG.BASE_URL}${API_CONFIG.ENDPOINTS.AUTH_REFRESH}`,
+        { refresh_token: refreshToken },
+        { timeout: APP_CONFIG.DEFAULT_TIMEOUT, headers: { 'Content-Type': 'application/json' } }
+      )
+      .then((response) => {
+        const { token, refresh_token } = response.data || {};
+        if (!token) return null;
+        this.setToken(token);
+        if (refresh_token) {
+          this.setRefreshToken(refresh_token);
+        }
+        return token;
+      })
+      .catch(() => {
+        this.clearAuth();
+        return null;
+      })
+      .finally(() => {
+        this.refreshPromise = null;
+      });
+
+    return this.refreshPromise;
   }
 
   public setErrorHandler(handler?: (error: ApiError) => void): void {
@@ -67,14 +129,14 @@ class ApiClient {
         details: error.response.data,
       };
     }
-    
+
     if (error.request) {
       return {
         message: 'Network error - please check your connection',
         status: 0,
       };
     }
-    
+
     return {
       message: error.message || 'An unexpected error occurred',
       status: -1,
@@ -90,8 +152,17 @@ class ApiClient {
     return localStorage.getItem(APP_CONFIG.TOKEN_KEY);
   }
 
+  public setRefreshToken(token: string): void {
+    localStorage.setItem(APP_CONFIG.REFRESH_TOKEN_KEY, token);
+  }
+
+  public getRefreshToken(): string | null {
+    return localStorage.getItem(APP_CONFIG.REFRESH_TOKEN_KEY);
+  }
+
   public clearAuth(): void {
     localStorage.removeItem(APP_CONFIG.TOKEN_KEY);
+    localStorage.removeItem(APP_CONFIG.REFRESH_TOKEN_KEY);
     localStorage.removeItem(APP_CONFIG.USER_KEY);
   }
 
@@ -100,7 +171,7 @@ class ApiClient {
   }
 
   // HTTP methods
-  public async get<T>(url: string, config?: AxiosRequestConfig): Promise<ApiResponse<T>> {
+  public async get<T>(url: string, config?: ApiRequestConfig): Promise<ApiResponse<T>> {
     const response: AxiosResponse<T> = await this.client.get(url, config);
     return {
       data: response.data,
@@ -108,7 +179,7 @@ class ApiClient {
     };
   }
 
-  public async post<T>(url: string, data?: any, config?: AxiosRequestConfig): Promise<ApiResponse<T>> {
+  public async post<T>(url: string, data?: any, config?: ApiRequestConfig): Promise<ApiResponse<T>> {
     const response: AxiosResponse<T> = await this.client.post(url, data, config);
     return {
       data: response.data,
@@ -116,7 +187,7 @@ class ApiClient {
     };
   }
 
-  public async put<T>(url: string, data?: any, config?: AxiosRequestConfig): Promise<ApiResponse<T>> {
+  public async put<T>(url: string, data?: any, config?: ApiRequestConfig): Promise<ApiResponse<T>> {
     const response: AxiosResponse<T> = await this.client.put(url, data, config);
     return {
       data: response.data,
@@ -124,7 +195,7 @@ class ApiClient {
     };
   }
 
-  public async delete<T>(url: string, config?: AxiosRequestConfig): Promise<ApiResponse<T>> {
+  public async delete<T>(url: string, config?: ApiRequestConfig): Promise<ApiResponse<T>> {
     const response: AxiosResponse<T> = await this.client.delete(url, config);
     return {
       data: response.data,
@@ -132,10 +203,10 @@ class ApiClient {
     };
   }
 
-  // Health check
+  // Health check (silent so caller controls warning UX)
   public async health(): Promise<boolean> {
     try {
-      await this.get('/health');
+      await this.get(API_CONFIG.ENDPOINTS.HEALTH, { _silent: true });
       return true;
     } catch {
       return false;
@@ -144,4 +215,4 @@ class ApiClient {
 }
 
 // Export singleton instance
-export const apiClient = new ApiClient(); 
+export const apiClient = new ApiClient();

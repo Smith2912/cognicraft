@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useState, useCallback } from 'react';
 import { authService, migrationService, type User, type MigrationStatus } from '../services/index.js';
 
 interface AuthWrapperProps {
@@ -9,10 +9,12 @@ export interface AuthState {
   isAuthenticated: boolean;
   user: User | null;
   isLoading: boolean;
+  authError: string | null;
   migrationStatus: MigrationStatus | null;
   showMigrationDialog: boolean;
   handleLogin: () => void;
   handleLogout: () => Promise<void>;
+  clearSession: () => void;
   handleMigration: () => Promise<void>;
   dismissMigration: () => void;
 }
@@ -21,48 +23,42 @@ const AuthWrapper: React.FC<AuthWrapperProps> = ({ children }) => {
   const [isAuthenticated, setIsAuthenticated] = useState<boolean>(false);
   const [user, setUser] = useState<User | null>(null);
   const [isLoading, setIsLoading] = useState<boolean>(true);
+  const [authError, setAuthError] = useState<string | null>(null);
   const [migrationStatus, setMigrationStatus] = useState<MigrationStatus | null>(null);
   const [showMigrationDialog, setShowMigrationDialog] = useState<boolean>(false);
 
-  // Initialize authentication state
+  // Initialize authentication state (handling OAuth redirect first)
   useEffect(() => {
     const initializeAuth = async () => {
       setIsLoading(true);
+      setAuthError(null);
       try {
-        console.log('🔐 Initializing authentication...');
-        
-        // Check if user is already authenticated
-        if (authService.isAuthenticated()) {
-          console.log('🔍 Token found, verifying with server...');
-          const userData = await authService.initializeAuth();
-          
-          if (userData) {
-            console.log('✅ Authentication verified:', userData.username);
-            setUser(userData);
-            setIsAuthenticated(true);
-            
-            // Check migration status
-            const migStatus = migrationService.checkMigrationStatus();
-            setMigrationStatus(migStatus);
-            
-            if (migStatus.needsMigration) {
-              console.log('📦 Migration needed - showing dialog');
-              setShowMigrationDialog(true);
-            }
-          } else {
-            console.log('❌ Token invalid, clearing auth');
-            setIsAuthenticated(false);
-            setUser(null);
-          }
-        } else {
-          console.log('🔍 No authentication token found');
-          
-          // Check if user has local data but isn't authenticated
+        const redirectResult = await authService.handleOAuthRedirect();
+        if (redirectResult.error) {
+          setAuthError(redirectResult.error);
+        }
+
+        let userData: User | null = redirectResult.user;
+        if (!userData && authService.isAuthenticated()) {
+          userData = await authService.initializeAuth();
+        }
+
+        if (userData) {
+          setUser(userData);
+          setIsAuthenticated(true);
+
           const migStatus = migrationService.checkMigrationStatus();
           setMigrationStatus(migStatus);
-          
+          if (migStatus.needsMigration) {
+            setShowMigrationDialog(true);
+          }
+        } else {
+          setIsAuthenticated(false);
+          setUser(null);
+
+          const migStatus = migrationService.checkMigrationStatus();
+          setMigrationStatus(migStatus);
           if (migStatus.hasLocalData && !migStatus.isAuthenticated) {
-            console.log('📦 Local data found but not authenticated');
             setShowMigrationDialog(true);
           }
         }
@@ -79,77 +75,72 @@ const AuthWrapper: React.FC<AuthWrapperProps> = ({ children }) => {
     initializeAuth();
   }, []);
 
+  const clearSession = useCallback(() => {
+    authService.clearAuth();
+    setIsAuthenticated(false);
+    setUser(null);
+    setMigrationStatus(null);
+    setShowMigrationDialog(false);
+  }, []);
+
   // Handle login
-  const handleLogin = () => {
-    console.log('🚀 Starting GitHub OAuth login...');
+  const handleLogin = useCallback(() => {
+    setAuthError(null);
     authService.startGitHubAuth();
-  };
+  }, []);
 
   // Handle logout
-  const handleLogout = async () => {
+  const handleLogout = useCallback(async () => {
     try {
-      console.log('👋 Logging out...');
       await authService.logout();
-      setIsAuthenticated(false);
-      setUser(null);
-      setMigrationStatus(null);
-      setShowMigrationDialog(false);
-      console.log('✅ Logout successful');
     } catch (error) {
       console.error('❌ Logout failed:', error);
-      // Clear local state even if server logout fails
-      authService.clearAuth();
-      setIsAuthenticated(false);
-      setUser(null);
+    } finally {
+      clearSession();
     }
-  };
+  }, [clearSession]);
 
   // Handle migration
-  const handleMigration = async () => {
+  const handleMigration = useCallback(async () => {
     if (!isAuthenticated) {
-      console.log('⚠️ Must be authenticated to migrate');
       handleLogin();
       return;
     }
 
     try {
-      console.log('🔄 Starting migration...');
       const result = await migrationService.performMigration();
-      
+
       if (result.success) {
-        console.log(`✅ Migration successful: ${result.migratedProjects} projects migrated`);
-        
-        // Update migration status
         const newStatus = migrationService.checkMigrationStatus();
         setMigrationStatus(newStatus);
         setShowMigrationDialog(false);
-        
-        // Optional: Clean up localStorage after successful migration
+
         if (result.migratedProjects > 0) {
-          migrationService.cleanupLocalStorage();
+          migrationService.cleanupLocalStorage(result.migratedProjectIds);
         }
       } else {
         console.error('❌ Migration failed:', result.errors);
-        // Keep dialog open to retry
       }
     } catch (error) {
       console.error('❌ Migration error:', error);
     }
-  };
+  }, [isAuthenticated, handleLogin]);
 
   // Dismiss migration dialog
-  const dismissMigration = () => {
+  const dismissMigration = useCallback(() => {
     setShowMigrationDialog(false);
-  };
+  }, []);
 
   const authState: AuthState = {
     isAuthenticated,
     user,
     isLoading,
+    authError,
     migrationStatus,
     showMigrationDialog,
     handleLogin,
     handleLogout,
+    clearSession,
     handleMigration,
     dismissMigration,
   };
@@ -157,4 +148,4 @@ const AuthWrapper: React.FC<AuthWrapperProps> = ({ children }) => {
   return <>{children(authState)}</>;
 };
 
-export default AuthWrapper; 
+export default AuthWrapper;

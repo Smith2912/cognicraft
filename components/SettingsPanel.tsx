@@ -1,12 +1,13 @@
 
-import React, { useEffect, useState, useCallback } from 'react';
+import React, { useState } from 'react';
 import { 
-  PlusIcon, LoginIcon, LogoutIcon, GithubIcon, TrashIcon, 
+  PlusIcon, LogoutIcon, GithubIcon, TrashIcon, 
   ShareIcon as SwitchIcon, CogIcon as EditIcon, UserCircleIcon,
   FolderIcon, CreditCardIcon, ArrowDownTrayIcon, PaintBrushIcon, AcademicCapIcon,
-  ProIcon, DocumentTextIcon, CheckIcon // Added CheckIcon
+  ProIcon, DocumentTextIcon, CheckIcon
 } from './icons'; 
-import { User, Project } from '../types'; 
+import { User, Project, AiAction } from '../types';
+import { isSafeHttpUrl } from '../services/urlUtils';
 
 interface EditableProjectDetails {
   name: string;
@@ -23,6 +24,8 @@ interface SettingsPanelProps {
   isOpen: boolean;
   onClose: () => void;
   currentUser: User | null;
+  isBackendAuthenticated: boolean;
+  onGitHubOAuthLogin: () => void;
   onLogin: (username: string) => void;
   onLogout: () => void;
   projects: Project[]; 
@@ -33,12 +36,12 @@ interface SettingsPanelProps {
   onUpdateProjectDetails: (projectId: string, updates: Partial<Pick<Project, 'name' | 'githubRepoUrl' | 'teamMemberUsernames' | 'teamMembers'>>) => void;
   onExportMarkdown: () => void; 
   currentNodesCount: number; 
-  currentProjectId: string | null;
   recentOpenclawActions: Array<{ action: string; payload?: any; timestamp: number }>;
   requireAiApproval: boolean;
   onToggleAiApproval: (value: boolean) => void;
-  pendingAiActions: Array<{ id: string; projectId: string; actions: Array<{ action: string; title?: string; parentNodeTitle?: string; subtasks?: Array<{ title: string }> }> }>;
+  pendingAiActions: Array<{ id: string; projectId: string; actions: AiAction[] }>;
   onApplyPendingAiAction: (pendingId: string) => void;
+  onDismissPendingAiAction: (pendingId: string) => void;
 }
 
 interface SettingsSectionProps {
@@ -64,6 +67,8 @@ const SettingsPanel = ({
   isOpen, 
   onClose, 
   currentUser, 
+  isBackendAuthenticated,
+  onGitHubOAuthLogin,
   onLogin, 
   onLogout,
   projects,
@@ -79,30 +84,13 @@ const SettingsPanel = ({
   onToggleAiApproval,
   pendingAiActions,
   onApplyPendingAiAction,
-}: SettingsPanelProps): JSX.Element | null => {
+  onDismissPendingAiAction,
+}: SettingsPanelProps): React.JSX.Element | null => {
   const [githubUsername, setGithubUsername] = useState('');
   const [newProjectName, setNewProjectName] = useState('');
   const [editingProjectId, setEditingProjectId] = useState<string | null>(null);
   const [editableProjectData, setEditableProjectData] = useState<EditableProjectDetails>({ name: '', githubRepoUrl: '', teamMemberUsernames: '' });
   const [editableTeamMembers, setEditableTeamMembers] = useState<EditableTeamMember[]>([]);
-
-  useEffect(() => {
-    const styleId = 'settings-panel-animation-style';
-    if (!document.getElementById(styleId) && isOpen) {
-      const styleElement = document.createElement('style');
-      styleElement.id = styleId;
-      styleElement.innerHTML = `
-        @keyframes fadeInScaleUp {
-          0% { opacity: 0; transform: scale(0.95); }
-          100% { opacity: 1; transform: scale(1); }
-        }
-        .animate-fadeInScaleUp {
-          animation: fadeInScaleUp 0.3s forwards cubic-bezier(0.165, 0.84, 0.44, 1);
-        }
-      `;
-      document.head.appendChild(styleElement);
-    }
-  }, [isOpen]);
 
   const handleLoginClick = () => {
     if (githubUsername.trim()) {
@@ -240,15 +228,33 @@ const SettingsPanel = ({
               <div className="text-xs text-dark-text-secondary space-y-2">
                 <div className="font-semibold text-dark-text-primary">Pending AI actions</div>
                 {pendingAiActions.map(item => (
-                  <div key={item.id} className="p-2 bg-dark-surface rounded-md border border-dark-border">
-                    <div className="text-dark-text-primary">{item.actions.length} action(s)</div>
-                    <button
-                      type="button"
-                      onClick={() => onApplyPendingAiAction(item.id)}
-                      className="text-xs mt-1 px-2 py-1 rounded-md bg-dark-accent hover:bg-dark-accent-hover text-white"
-                    >
-                      Apply
-                    </button>
+                  <div key={item.id} className="p-2 bg-dark-surface rounded-md border border-dark-border space-y-1.5">
+                    <div className="text-dark-text-primary font-medium">{item.actions.length} action(s)</div>
+                    <ul className="list-disc list-inside space-y-0.5 text-dark-text-secondary">
+                      {item.actions.map((action, idx) => (
+                        <li key={idx}>
+                          {action.action === 'CREATE_NODE'
+                            ? `Create node: ${action.title}`
+                            : `Create ${action.subtasks.length} subtask(s) under "${action.parentNodeTitle}"`}
+                        </li>
+                      ))}
+                    </ul>
+                    <div className="flex items-center space-x-2 pt-1">
+                      <button
+                        type="button"
+                        onClick={() => onApplyPendingAiAction(item.id)}
+                        className="text-xs px-2.5 py-1 rounded-md bg-dark-accent hover:bg-dark-accent-hover text-white"
+                      >
+                        Apply
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onDismissPendingAiAction(item.id)}
+                        className="text-xs px-2.5 py-1 rounded-md bg-dark-card hover:bg-dark-border text-dark-text-secondary"
+                      >
+                        Dismiss
+                      </button>
+                    </div>
                   </div>
                 ))}
               </div>
@@ -262,7 +268,9 @@ const SettingsPanel = ({
                   <img src={currentUser.avatarUrl} alt={currentUser.username} className="w-10 h-10 rounded-full border-2 border-dark-accent" />
                   <div>
                     <p className="text-sm font-medium">{currentUser.username}</p>
-                    <p className="text-xs text-dark-text-secondary">Logged in with GitHub (Simulated)</p>
+                    <p className="text-xs text-dark-text-secondary">
+                      {isBackendAuthenticated ? 'Signed in with GitHub' : 'Local offline profile'}
+                    </p>
                   </div>
                 </div>
                 <button
@@ -275,27 +283,35 @@ const SettingsPanel = ({
               </div>
             ) : (
               <>
-                <p className="text-sm text-dark-text-secondary">Connect your GitHub account (simulated).</p>
-                <div className="flex items-center space-x-2">
-                  <input
-                    type="text"
-                    value={githubUsername}
-                    onChange={(e) => setGithubUsername(e.target.value)}
-                    onKeyPress={handleUsernameKeyPress}
-                    placeholder="GitHub Username"
-                    className="flex-grow p-2 bg-dark-surface border border-dark-border rounded-md shadow-sm focus:ring-dark-accent focus:border-dark-accent text-sm"
-                    aria-label="GitHub username for login"
-                  />
-                  <button
-                    onClick={handleLoginClick}
-                    disabled={!githubUsername.trim()}
-                    className="flex items-center space-x-1.5 bg-gray-700 hover:bg-gray-600 text-white font-medium py-2 px-3 rounded-md shadow-sm text-sm transition-colors disabled:opacity-50"
-                  >
-                    <GithubIcon className="w-4 h-4" />
-                    <span>Login</span>
-                  </button>
+                <button
+                  type="button"
+                  onClick={onGitHubOAuthLogin}
+                  className="w-full flex items-center justify-center space-x-2 bg-gray-800 hover:bg-gray-700 border border-dark-border text-white font-medium py-2 px-3 rounded-md shadow-sm text-sm transition-colors"
+                >
+                  <GithubIcon className="w-4 h-4" />
+                  <span>Sign in with GitHub (OAuth)</span>
+                </button>
+                <div className="border-t border-dark-border pt-3 mt-2 space-y-2">
+                  <p className="text-xs text-dark-text-secondary">Or set a local offline display profile:</p>
+                  <div className="flex items-center space-x-2">
+                    <input
+                      type="text"
+                      value={githubUsername}
+                      onChange={(e) => setGithubUsername(e.target.value)}
+                      onKeyPress={handleUsernameKeyPress}
+                      placeholder="Local username"
+                      className="flex-grow p-2 bg-dark-surface border border-dark-border rounded-md shadow-sm focus:ring-dark-accent focus:border-dark-accent text-sm"
+                      aria-label="Local offline username"
+                    />
+                    <button
+                      onClick={handleLoginClick}
+                      disabled={!githubUsername.trim()}
+                      className="flex items-center space-x-1.5 bg-gray-700 hover:bg-gray-600 text-white font-medium py-2 px-3 rounded-md shadow-sm text-sm transition-colors disabled:opacity-50"
+                    >
+                      <span>Use Local</span>
+                    </button>
+                  </div>
                 </div>
-                <p className="text-xs text-dark-text-secondary/70">This is a simulated login. No real authentication occurs.</p>
               </>
             )}
           </SettingsSection>
@@ -311,7 +327,7 @@ const SettingsPanel = ({
               </div>
               {currentProjectId && (
                 <button
-                  onClick={() => navigator.clipboard.writeText(currentProjectId)}
+                  onClick={() => navigator.clipboard?.writeText(currentProjectId).catch(() => {})}
                   className="text-xs px-2 py-1 rounded-md bg-dark-card hover:bg-dark-border text-dark-text-secondary"
                 >
                   Copy
@@ -399,7 +415,7 @@ const SettingsPanel = ({
                         <div className="overflow-hidden mr-2">
                           <div className="flex items-center">
                               <span className={`text-sm font-medium mr-2 truncate ${project.id === currentProjectId ? 'text-dark-accent-hover' : ''}`}>{project.name}</span>
-                              {project.githubRepoUrl && (
+                              {project.githubRepoUrl && isSafeHttpUrl(project.githubRepoUrl) && (
                                   <a href={project.githubRepoUrl} target="_blank" rel="noopener noreferrer" title={project.githubRepoUrl} className="text-dark-text-secondary hover:text-dark-accent flex-shrink-0">
                                       <GithubIcon className="w-3.5 h-3.5"/>
                                   </a>

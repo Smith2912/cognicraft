@@ -1,6 +1,7 @@
 import React from 'react';
 import { PlusIcon, AppIcon, TrashIcon, GithubIcon, CogIcon } from './icons';
 import { User } from '../types';
+import { isSafeHttpUrl } from '../services/urlUtils';
 
 interface HeaderProps {
   onCreateNode: () => void;
@@ -38,7 +39,7 @@ const Header: React.FC<HeaderProps> = ({
               <span className="text-dark-text-secondary text-lg"> - {currentProjectName}</span>
             )}
           </h1>
-          {currentProjectRepoUrl && (
+          {currentProjectRepoUrl && isSafeHttpUrl(currentProjectRepoUrl) && (
             <a
               href={currentProjectRepoUrl}
               target="_blank"

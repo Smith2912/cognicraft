@@ -1,40 +1,23 @@
 # Migration Status
 
 ## Overview
-CogniCraft is transitioning from a localStorage-only application to a full-stack cloud-connected application with backend authentication and project management.
+CogniCraft supports both offline `localStorage` usage and optional full-stack cloud sync (PostgreSQL + GitHub OAuth + JWT refresh tokens).
 
-## ✅ **COMPLETED: Backend Integration (Sessions 1-2)**
+## Current Architecture
 
-### **Session 1: Core App Integration** ✅ **COMPLETE**
-- ✅ **Authentication Infrastructure**: Complete auth state management with backend integration
-- ✅ **Project Management**: Hybrid localStorage + backend system with automatic fallbacks
-- ✅ **Data Persistence**: Dual-layer saving (immediate localStorage + cloud backup)
-- ✅ **Online/Offline Support**: Graceful degradation and error handling
-- ✅ **Type Compatibility**: Backend ↔ Frontend type conversion layers
-- ✅ **Build Success**: All integrations compile without blocking errors
+### Frontend (React 19 + TypeScript + Vite + Tailwind CSS v4)
+- **Theme & Canvas:** Tailwind CSS v4 `@theme` palette, SVG canvas with zoom, Alt/middle-mouse pan, multi-node drag, grid snapping, and undo/redo history.
+- **Auth:** `AuthWrapper` is the single source of truth, handling the one-time OAuth code redirect (`/auth/success?code=...` → `POST /api/v1/auth/exchange`) and passing state into `App`.
+- **Services:** `apiClient` (single-flight 401 token refresh), `projectService` (camelCase ↔ snake_case DTO mappers), `projectRepository` (debounced autosave including `chatMessages`, corrupt-data recovery), and `migrationService` (UUID remapping during import).
+- **Local AI:** `services/geminiService.ts` is currently a deterministic template placeholder — it emits sample JSON actions for `"create node(s)"` and `"subtasks ... titled '...'"` prompts and echoes other messages.
 
-## 🔄 **Current Architecture**
+### Backend (Node.js / Express / Sequelize / PostgreSQL / WebSocket)
+- **Database:** SQL migrations (`001`–`007`) with `npm run migrate`, `ON DELETE CASCADE` foreign keys, and `tags JSONB` on `nodes`.
+- **Authentication:** JWT access & refresh tokens with matching `issuer`/`audience`/`expiresIn`, single-use OAuth exchange code flow, and conditional GitHub strategy registration (`503` when unconfigured).
+- **Authorization & Validation:** Owner-only project deletion and team changes, explicit field allowlists on node endpoints, public-only owner projections, and `http`/`https` URL validation.
+- **OpenClaw Local API:** Loopback socket IP check only, fail-closed `OPENCLAW_TOKEN` verification via `crypto.timingSafeEqual`, rate limiting, bounded queue, deduplicated delivery, and header/first-message WebSocket auth.
 
-### **Frontend (React + TypeScript)**
-- ✅ **Authentication**: `authService` with login/logout/token management
-- ✅ **Projects**: `projectService` with CRUD operations and canvas state management
-- ✅ **Local AI**: OpenClaw-local placeholder AI (no external providers)
-- ✅ **Migration**: `migrationService` for localStorage → backend data transfer
-- ✅ **UI Components**: Complete component library with backend integration
-- ✅ **State Management**: Hybrid local + backend state with fallbacks
-
-### **Backend (Node.js/Express + PostgreSQL)**
-- ✅ **Database**: PostgreSQL schema (users, projects, nodes, edges, chat)
-- ✅ **Authentication**: JWT-based auth with secure token management
-- ✅ **Project Management**: Full CRUD with canvas state persistence
-- ✅ **OpenClaw Command API**: `/api/v1/openclaw/action` for local automation
-
-## 🚀 **Current Status: LOCAL AI ONLY**
-
-- External AI providers removed (Gemini/OpenRouter)
-- Local OpenClaw AI placeholder is active
-- AI Model selector removed from UI
-
----
-
-**Status: CogniCraft now runs with local-only AI and is ready for OpenClaw-driven workflows.**
+## Tests & CI
+- Frontend unit tests: `npm test` (Vitest)
+- Backend unit & route tests: `cd backend && npm test` (Vitest + Supertest)
+- GitHub Actions CI: `.github/workflows/ci.yml`

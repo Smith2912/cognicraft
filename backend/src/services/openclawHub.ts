@@ -15,17 +15,32 @@ export const removeClient = (projectId: string, socket: WebSocket) => {
   if (set.size === 0) clientsByProject.delete(projectId);
 };
 
-export const broadcastAction = (projectId: string, action: any) => {
+export const hasClients = (projectId: string): boolean => {
   const set = clientsByProject.get(projectId);
-  if (!set || set.size === 0) return;
+  return Boolean(set && set.size > 0);
+};
+
+export const broadcastAction = (projectId: string, action: any): number => {
+  const set = clientsByProject.get(projectId);
+  if (!set || set.size === 0) return 0;
   const payload = JSON.stringify({ type: 'action', action });
-  for (const client of set) {
+  let delivered = 0;
+
+  for (const client of Array.from(set)) {
+    if (client.readyState !== 1) {
+      set.delete(client);
+      continue;
+    }
     try {
-      if (client.readyState === 1) {
-        client.send(payload);
-      }
+      client.send(payload);
+      delivered += 1;
     } catch {
-      // ignore
+      set.delete(client);
     }
   }
+
+  if (set.size === 0) {
+    clientsByProject.delete(projectId);
+  }
+  return delivered;
 };

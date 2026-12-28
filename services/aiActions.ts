@@ -95,7 +95,7 @@ export const parseAiActionsFromResponse = (aiResponse: string): AiAction[] => {
         if (result.success) {
           result.data.forEach(action => actions.push(normalizeAction(action)));
         } else {
-          console.warn('[aiActions] Invalid AI action array payload:', result.error.flatten());
+          console.warn('[aiActions] Invalid AI action array payload:', z.flattenError(result.error));
         }
         continue;
       }
@@ -104,7 +104,7 @@ export const parseAiActionsFromResponse = (aiResponse: string): AiAction[] => {
       if (result.success) {
         actions.push(normalizeAction(result.data));
       } else {
-        console.warn('[aiActions] Invalid AI action payload:', result.error.flatten());
+        console.warn('[aiActions] Invalid AI action payload:', z.flattenError(result.error));
       }
     } catch (error) {
       console.warn('[aiActions] Failed to parse JSON code block:', error);

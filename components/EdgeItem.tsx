@@ -1,6 +1,6 @@
 import React from 'react';
 import { NodeData, Point } from '../types';
-import { NODE_WIDTH, NODE_HEIGHT, COLORS } from '../constants';
+import { NODE_WIDTH, NODE_HEIGHT } from '../constants';
 
 interface EdgeItemProps {
   id: string; 
@@ -36,7 +36,7 @@ const EdgeItem = ({
     isSelected,
     onEdgeClick,
     onEdgeContextMenu
-}: EdgeItemProps): JSX.Element => {
+}: EdgeItemProps): React.JSX.Element => {
   const p1 = getHandlePosition(sourceNode, sourceHandlePosition);
   const p2 = getHandlePosition(targetNode, targetHandlePosition);
 

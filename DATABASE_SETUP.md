@@ -105,8 +105,9 @@ Look for these success messages:
 
 ### 3. Test API Endpoints
 Once backend is running, test:
-- Health check: http://localhost:3001/api/v1/health
-- Auth endpoints: http://localhost:3001/api/v1/auth/
+- Health check: http://localhost:3001/health
+- Status: http://localhost:3001/api/v1/status
+- Auth endpoints: http://localhost:3001/api/v1/auth/me
 
 ## Troubleshooting
 
@@ -165,12 +166,11 @@ psql -U postgres -d cognicraft
 
 ## Database Schema
 
-The backend automatically creates these tables when started:
-- `users` - User accounts and profiles
-- `projects` - Project data and metadata
-- `canvas_nodes` - Node graph data
-- `canvas_edges` - Edge connections
-- `ai_preferences` - User AI model settings
+Run `cd backend && npm run migrate` to apply the SQL migrations creating these tables:
+- `users` - User accounts, GitHub OAuth identifiers, and AI preferences
+- `projects` - Project metadata, owner FK, and team members
+- `nodes` - Node graph items (including `tags` JSONB column)
+- `edges` - Edge connections (`ON DELETE CASCADE` FKs)
 
 ## Development Workflow
 

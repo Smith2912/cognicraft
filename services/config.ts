@@ -1,9 +1,22 @@
+export const normalizeApiBaseUrl = (raw?: string): string => {
+  if (!raw) return '';
+  let trimmed = raw.trim();
+  if (!trimmed) return '';
+  // Strip trailing slashes
+  trimmed = trimmed.replace(/\/+$/, '');
+  // Strip a trailing /api segment so endpoints starting with /api/v1 never double-prefix
+  trimmed = trimmed.replace(/\/api$/i, '');
+  return trimmed;
+};
+
 export const API_CONFIG = {
-  BASE_URL: import.meta.env.VITE_API_URL || '',
+  BASE_URL: normalizeApiBaseUrl(import.meta.env.VITE_API_URL),
   API_VERSION: 'v1',
   ENDPOINTS: {
     // Authentication
     AUTH_GITHUB: '/api/v1/auth/github',
+    AUTH_EXCHANGE: '/api/v1/auth/exchange',
+    AUTH_REFRESH: '/api/v1/auth/refresh',
     AUTH_ME: '/api/v1/auth/me',
     AUTH_LOGOUT: '/api/v1/auth/logout',
 
@@ -16,23 +29,29 @@ export const API_CONFIG = {
 
     // System
     HEALTH: '/health',
-    STATUS: '/api/v1/status'
-  }
+    STATUS: '/api/v1/status',
+  },
 };
 
 export const APP_CONFIG = {
   TOKEN_KEY: 'cognicraft_token',
+  REFRESH_TOKEN_KEY: 'cognicraft_refresh_token',
   USER_KEY: 'cognicraft_user',
   MIGRATION_KEY: 'cognicraft_migrated',
   DEFAULT_TIMEOUT: 10000,
-  MAX_RETRIES: 3
+  MAX_RETRIES: 3,
 };
 
-// Helper to build URLs with parameters
-export const buildUrl = (endpoint: string, params: Record<string, string> = {}) => {
-  let url = `${API_CONFIG.BASE_URL}${endpoint}`;
+// Build a relative endpoint path with encoded params (for use with apiClient, which sets baseURL)
+export const buildUrl = (endpoint: string, params: Record<string, string> = {}): string => {
+  let path = endpoint;
   Object.entries(params).forEach(([key, value]) => {
-    url = url.replace(`:${key}`, value);
+    path = path.replace(`:${key}`, encodeURIComponent(value));
   });
-  return url;
+  return path;
+};
+
+// Build a full URL including API_CONFIG.BASE_URL (for browser navigation like OAuth redirects)
+export const buildFullUrl = (endpoint: string, params: Record<string, string> = {}): string => {
+  return `${API_CONFIG.BASE_URL}${buildUrl(endpoint, params)}`;
 };

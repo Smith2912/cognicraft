@@ -1,7 +1,8 @@
 import React from 'react';
 import { NodeData, NodeStatus } from '../types';
-import { NODE_WIDTH, NODE_HEIGHT, NODE_STATUS_CONFIG, RESIZE_HANDLE_SIZE, COLORS } from '../constants';
-import { CheckCircleIcon, ICON_MAP, LinkIcon } from './icons'; // Use ICON_MAP and LinkIcon
+import { NODE_WIDTH, NODE_HEIGHT, NODE_STATUS_CONFIG, RESIZE_HANDLE_SIZE } from '../constants';
+import { CheckCircleIcon, ICON_MAP, LinkIcon } from './icons';
+import { isValidGitHubIssueUrl as checkValidGitHubIssueUrl } from '../services/urlUtils';
 
 interface NodeItemProps {
   node: NodeData;
@@ -50,7 +51,7 @@ const NodeItem: React.FC<NodeItemProps> = ({ node, isSelected, isConnecting, onN
   const SelectedIcon = ICON_MAP[node.iconId || 'default'] || ICON_MAP.default;
   const tagsToDisplay = node.tags?.slice(0, maxTagsToShow) || [];
   const hasMoreTags = (node.tags?.length || 0) > maxTagsToShow && maxTagsToShow > 0;
-  const isValidGitHubIssueUrl = node.githubIssueUrl && node.githubIssueUrl.trim().startsWith('https://github.com/') && node.githubIssueUrl.includes('/issues/');
+  const isValidGitHubIssueUrl = checkValidGitHubIssueUrl(node.githubIssueUrl);
 
   return (
     <g

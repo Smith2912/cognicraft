@@ -1,5 +1,16 @@
 @import "tailwindcss";
 
+@theme {
+  --color-dark-bg: #1F1C2D;
+  --color-dark-surface: #2A263E;
+  --color-dark-card: #3B3753;
+  --color-dark-border: #4A4566;
+  --color-dark-text-primary: #E0DFFD;
+  --color-dark-text-secondary: #A09ECB;
+  --color-dark-accent: #7B61FF;
+  --color-dark-accent-hover: #937FFF;
+}
+
 /* App base styles */
 body {
   margin: 0;
@@ -28,4 +39,13 @@ svg text::-moz-selection { background: none; }
 }
 ::-webkit-scrollbar-thumb:hover {
   background: #7B61FF;
+}
+
+@keyframes fadeInScaleUp {
+  0% { opacity: 0; transform: scale(0.95); }
+  100% { opacity: 1; transform: scale(1); }
+}
+
+.animate-fadeInScaleUp {
+  animation: fadeInScaleUp 0.3s forwards cubic-bezier(0.165, 0.84, 0.44, 1);
 }

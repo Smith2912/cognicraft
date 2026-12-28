@@ -1,11 +1,12 @@
 import { apiClient, ApiResponse } from './apiClient.js';
 import { API_CONFIG, buildUrl } from './config.js';
-import { NodeData, EdgeData } from '../types.js';
+import { NodeData, EdgeData, NodeStatus } from '../types.js';
+import { NODE_WIDTH, NODE_HEIGHT, GRID_SIZE } from '../constants.js';
 
 export interface Project {
   id: string;
   name: string;
-  github_repo_url?: string;
+  github_repo_url?: string | null;
   team_member_usernames?: string[];
   team_members?: Array<{ username: string; role: 'editor' | 'viewer' }>;
   owner_user_id: string;
@@ -44,7 +45,7 @@ export interface CreateProjectRequest {
 
 export interface UpdateProjectRequest {
   name?: string;
-  github_repo_url?: string;
+  github_repo_url?: string | null;
   team_member_usernames?: string[];
   team_members?: Array<{ username: string; role: 'editor' | 'viewer' }>;
 }
@@ -55,6 +56,88 @@ export interface CanvasState {
   selected_node_ids: string[];
   selected_edge_id?: string;
 }
+
+export interface BackendNodeDto {
+  id: string;
+  title: string;
+  description?: string;
+  status?: NodeStatus | string;
+  x_position: number;
+  y_position: number;
+  width?: number;
+  height?: number;
+  tags?: string[];
+  icon_id?: string;
+  github_issue_url?: string | null;
+}
+
+export interface BackendEdgeDto {
+  id: string;
+  source_node_id: string;
+  target_node_id: string;
+  source_handle?: 'top' | 'bottom' | 'left' | 'right';
+  target_handle?: 'top' | 'bottom' | 'left' | 'right';
+}
+
+export const toBackendNode = (node: NodeData): BackendNodeDto => ({
+  id: node.id,
+  title: node.title,
+  description: node.description ?? '',
+  status: node.status || NodeStatus.ToDo,
+  x_position: Math.round(node.x),
+  y_position: Math.round(node.y),
+  width: Math.round(node.width ?? NODE_WIDTH),
+  height: Math.round(node.height ?? NODE_HEIGHT),
+  tags: Array.isArray(node.tags) ? node.tags : [],
+  icon_id: node.iconId || 'github',
+  github_issue_url: node.githubIssueUrl?.trim() || null,
+});
+
+export const fromBackendNode = (node: any): NodeData => ({
+  id: node.id,
+  x: node.x_position ?? node.x ?? GRID_SIZE * 2,
+  y: node.y_position ?? node.y ?? GRID_SIZE * 2,
+  title: node.title || 'New Task',
+  description: node.description || '',
+  status: (node.status as NodeStatus) || NodeStatus.ToDo,
+  width: node.width || NODE_WIDTH,
+  height: node.height || NODE_HEIGHT,
+  tags: Array.isArray(node.tags) ? node.tags : [],
+  iconId: node.icon_id || node.iconId || 'github',
+  githubIssueUrl: node.github_issue_url || node.githubIssueUrl || undefined,
+});
+
+export const toBackendEdge = (edge: EdgeData): BackendEdgeDto => ({
+  id: edge.id,
+  source_node_id: edge.sourceId,
+  target_node_id: edge.targetId,
+  source_handle: edge.sourceHandle,
+  target_handle: edge.targetHandle,
+});
+
+export const fromBackendEdge = (edge: any): EdgeData => ({
+  id: edge.id,
+  sourceId: edge.source_node_id || edge.sourceId,
+  targetId: edge.target_node_id || edge.targetId,
+  sourceHandle: edge.source_handle || edge.sourceHandle,
+  targetHandle: edge.target_handle || edge.targetHandle,
+});
+
+const toBackendNodePartial = (updates: Partial<NodeData>): Partial<BackendNodeDto> => {
+  const payload: Partial<BackendNodeDto> = {};
+  if (updates.id !== undefined) payload.id = updates.id;
+  if (updates.title !== undefined) payload.title = updates.title;
+  if (updates.description !== undefined) payload.description = updates.description;
+  if (updates.status !== undefined) payload.status = updates.status;
+  if (updates.x !== undefined) payload.x_position = Math.round(updates.x);
+  if (updates.y !== undefined) payload.y_position = Math.round(updates.y);
+  if (updates.width !== undefined) payload.width = Math.round(updates.width);
+  if (updates.height !== undefined) payload.height = Math.round(updates.height);
+  if (updates.tags !== undefined) payload.tags = updates.tags;
+  if (updates.iconId !== undefined) payload.icon_id = updates.iconId;
+  if (updates.githubIssueUrl !== undefined) payload.github_issue_url = updates.githubIssueUrl?.trim() || null;
+  return payload;
+};
 
 class ProjectService {
   // Get all projects for current user
@@ -67,26 +150,58 @@ class ProjectService {
 
   // Get specific project with canvas data
   public async getProject(projectId: string): Promise<{ project: Project; canvas: { nodes: NodeData[]; edges: EdgeData[] } }> {
-    const response: ApiResponse<{ project: Project; canvas: { nodes: NodeData[]; edges: EdgeData[] } }> = await apiClient.get(
+    const response: ApiResponse<{ project: Project; canvas: { nodes: any[]; edges: any[] } }> = await apiClient.get(
       buildUrl(API_CONFIG.ENDPOINTS.PROJECT_DETAIL, { id: projectId })
     );
-    return response.data;
+    return {
+      project: response.data.project,
+      canvas: {
+        nodes: (response.data.canvas?.nodes || []).map(fromBackendNode),
+        edges: (response.data.canvas?.edges || []).map(fromBackendEdge),
+      },
+    };
   }
 
   // Create new project
   public async createProject(projectData: CreateProjectRequest): Promise<Project> {
+    const payload: Record<string, any> = { name: projectData.name };
+    const trimmedUrl = projectData.github_repo_url?.trim();
+    if (trimmedUrl) {
+      payload.github_repo_url = trimmedUrl;
+    }
+    if (projectData.team_member_usernames !== undefined) {
+      payload.team_member_usernames = projectData.team_member_usernames;
+    }
+    if (projectData.team_members !== undefined) {
+      payload.team_members = projectData.team_members;
+    }
+
     const response: ApiResponse<{ project: Project }> = await apiClient.post(
       API_CONFIG.ENDPOINTS.PROJECTS,
-      projectData
+      payload
     );
     return response.data.project;
   }
 
   // Update project
   public async updateProject(projectId: string, updates: UpdateProjectRequest): Promise<Project> {
+    const payload: Record<string, any> = {};
+    if (updates.name !== undefined) payload.name = updates.name;
+    if (updates.github_repo_url !== undefined) {
+      payload.github_repo_url = typeof updates.github_repo_url === 'string'
+        ? updates.github_repo_url.trim()
+        : '';
+    }
+    if (updates.team_member_usernames !== undefined) {
+      payload.team_member_usernames = updates.team_member_usernames;
+    }
+    if (updates.team_members !== undefined) {
+      payload.team_members = updates.team_members;
+    }
+
     const response: ApiResponse<{ project: Project }> = await apiClient.put(
       buildUrl(API_CONFIG.ENDPOINTS.PROJECT_DETAIL, { id: projectId }),
-      updates
+      payload
     );
     return response.data.project;
   }
@@ -99,39 +214,50 @@ class ProjectService {
   }
 
   // Save canvas state (nodes + edges + selection)
-  public async saveCanvasState(projectId: string, canvasState: CanvasState): Promise<number> {
-    const response: ApiResponse<{ message: string; new_history_sequence: number }> = 
+  public async saveCanvasState(projectId: string, canvasState: CanvasState): Promise<{ nodes_count: number; edges_count: number }> {
+    const response: ApiResponse<{ message: string; nodes_count: number; edges_count: number }> =
       await apiClient.put(
         buildUrl(API_CONFIG.ENDPOINTS.PROJECT_CANVAS, { id: projectId }),
-        canvasState
+        {
+          nodes: canvasState.nodes.map(toBackendNode),
+          edges: canvasState.edges.map(toBackendEdge),
+          selected_node_ids: canvasState.selected_node_ids,
+          selected_edge_id: canvasState.selected_edge_id,
+        }
       );
-    return response.data.new_history_sequence;
+    return {
+      nodes_count: response.data.nodes_count,
+      edges_count: response.data.edges_count,
+    };
   }
 
   // Get canvas state only (without full project data)
   public async getCanvasState(projectId: string): Promise<{ nodes: NodeData[]; edges: EdgeData[] }> {
-    const response: ApiResponse<{ nodes: NodeData[]; edges: EdgeData[] }> = await apiClient.get(
+    const response: ApiResponse<{ nodes: any[]; edges: any[] }> = await apiClient.get(
       buildUrl(API_CONFIG.ENDPOINTS.PROJECT_CANVAS, { id: projectId })
     );
-    return response.data;
+    return {
+      nodes: (response.data.nodes || []).map(fromBackendNode),
+      edges: (response.data.edges || []).map(fromBackendEdge),
+    };
   }
 
   // Create single node
-  public async createNode(projectId: string, nodeData: Partial<NodeData>): Promise<NodeData> {
-    const response: ApiResponse<NodeData> = await apiClient.post(
+  public async createNode(projectId: string, nodeData: NodeData): Promise<NodeData> {
+    const response: ApiResponse<{ node: BackendNodeDto }> = await apiClient.post(
       buildUrl(API_CONFIG.ENDPOINTS.PROJECT_NODES, { id: projectId }),
-      nodeData
+      toBackendNode(nodeData)
     );
-    return response.data;
+    return fromBackendNode(response.data.node);
   }
 
   // Update single node
   public async updateNode(projectId: string, nodeId: string, nodeData: Partial<NodeData>): Promise<NodeData> {
-    const response: ApiResponse<NodeData> = await apiClient.put(
+    const response: ApiResponse<{ node: BackendNodeDto }> = await apiClient.put(
       buildUrl(API_CONFIG.ENDPOINTS.PROJECT_NODE_DETAIL, { id: projectId, nodeId }),
-      nodeData
+      toBackendNodePartial(nodeData)
     );
-    return response.data;
+    return fromBackendNode(response.data.node);
   }
 
   // Delete single node (and related edges)
@@ -140,57 +266,7 @@ class ProjectService {
       buildUrl(API_CONFIG.ENDPOINTS.PROJECT_NODE_DETAIL, { id: projectId, nodeId })
     );
   }
-
-  // Migration helper: Import localStorage data
-  public async migrateLocalStorageData(): Promise<{ success: boolean; migratedProjects: number }> {
-    try {
-      const localProjects = this.getLocalStorageProjects();
-      let migratedCount = 0;
-
-      for (const localProject of localProjects) {
-        try {
-          // Create project
-          const project = await this.createProject({
-            name: localProject.name,
-            github_repo_url: localProject.githubRepo,
-          });
-
-          // Save canvas state if exists
-          if (localProject.nodes.length > 0 || localProject.edges.length > 0) {
-            await this.saveCanvasState(project.id, {
-              nodes: localProject.nodes,
-              edges: localProject.edges,
-              selected_node_ids: [],
-              selected_edge_id: undefined,
-            });
-          }
-
-          migratedCount++;
-        } catch (error) {
-          console.error(`Failed to migrate project "${localProject.name}":`, error);
-        }
-      }
-
-      return { success: true, migratedProjects: migratedCount };
-    } catch (error) {
-      console.error('Migration failed:', error);
-      return { success: false, migratedProjects: 0 };
-    }
-  }
-
-  // Helper to get localStorage projects
-  private getLocalStorageProjects(): any[] {
-    try {
-      const projectsData = localStorage.getItem('cognicraft_projects');
-      if (!projectsData) return [];
-
-      const projects = JSON.parse(projectsData);
-      return Array.isArray(projects) ? projects : [];
-    } catch {
-      return [];
-    }
-  }
 }
 
 // Export singleton instance
-export const projectService = new ProjectService(); 
+export const projectService = new ProjectService();

@@ -1,5 +1,5 @@
 import { apiClient, ApiResponse } from './apiClient.js';
-import { API_CONFIG, APP_CONFIG, buildUrl } from './config.js';
+import { API_CONFIG, APP_CONFIG, buildFullUrl } from './config.js';
 
 export interface User {
   id: string;
@@ -7,32 +7,67 @@ export interface User {
   email?: string;
   avatar_url?: string;
   created_at: string;
-  updated_at: string;
+  updated_at?: string;
 }
 
 export interface AuthResponse {
   token: string;
+  refresh_token?: string;
   user: User;
 }
 
 class AuthService {
   // Start GitHub OAuth flow
   public startGitHubAuth(): void {
-    const authUrl = buildUrl(API_CONFIG.ENDPOINTS.AUTH_GITHUB);
+    const authUrl = buildFullUrl(API_CONFIG.ENDPOINTS.AUTH_GITHUB);
     window.location.href = authUrl;
   }
 
-  // Handle OAuth callback (called when returning from GitHub)
-  public async handleOAuthCallback(code: string, state?: string): Promise<User> {
-    try {
-      // The backend will handle the OAuth exchange automatically
-      // when we're redirected back from GitHub
-      const user = await this.getCurrentUser();
-      return user;
-    } catch (error) {
-      console.error('OAuth callback error:', error);
-      throw new Error('Authentication failed');
+  // Exchange one-time OAuth code for JWT tokens and user data
+  public async exchangeOAuthCode(code: string): Promise<User> {
+    const response: ApiResponse<AuthResponse> = await apiClient.post(
+      API_CONFIG.ENDPOINTS.AUTH_EXCHANGE,
+      { code }
+    );
+    const { token, refresh_token, user } = response.data;
+    this.setToken(token);
+    if (refresh_token) {
+      apiClient.setRefreshToken(refresh_token);
     }
+    this.setUser(user);
+    return user;
+  }
+
+  // Inspect browser URL for OAuth redirect (/auth/success?code=... or /auth/error?message=...)
+  public async handleOAuthRedirect(): Promise<{ user: User | null; error: string | null }> {
+    const { pathname, search } = window.location;
+    if (pathname === '/auth/error') {
+      const params = new URLSearchParams(search);
+      const message = params.get('message') || 'GitHub authentication failed';
+      window.history.replaceState({}, '', '/');
+      return { user: null, error: message };
+    }
+
+    if (pathname === '/auth/success') {
+      const params = new URLSearchParams(search);
+      const code = params.get('code');
+      window.history.replaceState({}, '', '/');
+
+      if (!code) {
+        return { user: null, error: 'Missing authorization code from GitHub login' };
+      }
+
+      try {
+        const user = await this.exchangeOAuthCode(code);
+        return { user, error: null };
+      } catch (error: any) {
+        console.error('OAuth code exchange failed:', error);
+        this.clearAuth();
+        return { user: null, error: error?.message || 'Failed to complete GitHub login' };
+      }
+    }
+
+    return { user: null, error: null };
   }
 
   // Get current authenticated user
@@ -41,7 +76,7 @@ class AuthService {
       const response: ApiResponse<{ user: User }> = await apiClient.get(
         API_CONFIG.ENDPOINTS.AUTH_ME
       );
-      
+
       const user = response.data.user;
       this.setUser(user);
       return user;
@@ -54,7 +89,9 @@ class AuthService {
   // Logout user
   public async logout(): Promise<void> {
     try {
-      await apiClient.post(API_CONFIG.ENDPOINTS.AUTH_LOGOUT);
+      if (this.isAuthenticated()) {
+        await apiClient.post(API_CONFIG.ENDPOINTS.AUTH_LOGOUT, undefined, { _silent: true });
+      }
     } catch (error) {
       console.error('Logout error:', error);
     } finally {
@@ -94,7 +131,6 @@ class AuthService {
 
   public clearAuth(): void {
     apiClient.clearAuth();
-    localStorage.removeItem(APP_CONFIG.USER_KEY);
   }
 
   // Check if user data is available locally
@@ -109,9 +145,7 @@ class AuthService {
     }
 
     try {
-      // Verify token is still valid and get fresh user data
-      const user = await this.getCurrentUser();
-      return user;
+      return await this.getCurrentUser();
     } catch (error) {
       console.error('Auth initialization failed:', error);
       this.clearAuth();
@@ -119,11 +153,20 @@ class AuthService {
     }
   }
 
-  // Migration helper: Check if user has localStorage data to migrate
+  // Migration helper: Check if user has localStorage project data to migrate
   public hasLocalStorageData(): boolean {
-    const projects = localStorage.getItem('cognicraft_projects');
-    const currentProject = localStorage.getItem('cognicraft_currentProject');
-    return !!(projects || currentProject);
+    const checkArrayKey = (key: string): boolean => {
+      const raw = localStorage.getItem(key);
+      if (!raw) return false;
+      try {
+        const parsed = JSON.parse(raw);
+        return Array.isArray(parsed) && parsed.length > 0;
+      } catch {
+        return false;
+      }
+    };
+
+    return checkArrayKey('plannerProjects') || checkArrayKey('cognicraft_projects');
   }
 
   // Mark data as migrated
@@ -137,4 +180,4 @@ class AuthService {
 }
 
 // Export singleton instance
-export const authService = new AuthService(); 
+export const authService = new AuthService();
