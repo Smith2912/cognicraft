@@ -26,6 +26,7 @@ interface LeftControlsToolbarProps {
   onClearCanvas?: () => void;
   nodesCount: number;
   edgesCount?: number;
+  isWorkspaceSyncActive?: boolean;
 }
 
 const Divider: React.FC = () => (
@@ -48,6 +49,7 @@ const LeftControlsToolbar: React.FC<LeftControlsToolbarProps> = ({
   onClearCanvas,
   nodesCount,
   edgesCount = 0,
+  isWorkspaceSyncActive = false,
 }) => {
   const btnClass =
     'p-2 rounded-lg text-[#9CA3B2] hover:text-[#F3F4F6] hover:bg-white/[0.07] transition-colors duration-150 disabled:opacity-35 disabled:cursor-not-allowed disabled:hover:bg-transparent disabled:hover:text-[#9CA3B2] focus:outline-none focus:ring-1 focus:ring-accent/60';
@@ -56,6 +58,15 @@ const LeftControlsToolbar: React.FC<LeftControlsToolbarProps> = ({
     <>
       {/* Subtle bottom-left canvas telemetry */}
       <div className="absolute bottom-5 left-5 z-20 hidden sm:flex items-center gap-2.5 px-3 py-1.5 rounded-lg bg-[#111319]/85 backdrop-blur-md border border-white/[0.07] text-[11px] pointer-events-none select-none shadow-[0_8px_24px_rgba(0,0,0,0.4)]">
+        {isWorkspaceSyncActive && (
+          <>
+            <span className="inline-flex items-center gap-1.5 font-mono text-[#6EE7B7]">
+              <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
+              MCP Live
+            </span>
+            <span className="text-white/[0.15]">|</span>
+          </>
+        )}
         <span className="font-mono text-[#9CA3B2]">
           {nodesCount} {nodesCount === 1 ? 'node' : 'nodes'} · {edgesCount} {edgesCount === 1 ? 'edge' : 'edges'}
         </span>

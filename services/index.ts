@@ -17,6 +17,9 @@ export * from './geminiService.js';
 // OpenClaw integration
 export * from './openclawService.js';
 
+// Local workspace sync (T3 Code MCP live bridge)
+export * from './workspaceSyncService.js';
+
 // Migration utilities
 export * from './migrationService.js';
 

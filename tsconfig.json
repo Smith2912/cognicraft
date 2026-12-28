@@ -27,5 +27,5 @@
       "@/*" :  ["./*"]
     }
   },
-  "exclude": ["backend", "dist", "node_modules"]
+  "exclude": ["backend", "mcp-server", "dist", "node_modules"]
 }

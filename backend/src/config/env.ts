@@ -40,6 +40,13 @@ export const config = {
   OPENCLAW_TOKEN: process.env.OPENCLAW_TOKEN || '',
   OPENCLAW_ALLOW_REMOTE: process.env.OPENCLAW_ALLOW_REMOTE === 'true',
 
+  // Local Workspace Sync (zero-DB shared JSON store for T3 Code MCP)
+  COGNICRAFT_STORE_PATH: process.env.COGNICRAFT_STORE_PATH || '',
+  COGNICRAFT_LOCAL_WORKSPACE:
+    process.env.COGNICRAFT_LOCAL_WORKSPACE !== undefined
+      ? process.env.COGNICRAFT_LOCAL_WORKSPACE === 'true'
+      : process.env.NODE_ENV !== 'production',
+
   // Logging
   LOG_LEVEL: process.env.LOG_LEVEL || 'info',
 };

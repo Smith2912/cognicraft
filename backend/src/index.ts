@@ -12,7 +12,10 @@ import authRoutes from './routes/auth.js';
 import projectRoutes from './routes/projects.js';
 import canvasRoutes from './routes/canvas.js';
 import openclawRoutes from './routes/openclaw.js';
+import workspaceRoutes from './routes/workspace.js';
 import { addClient, removeClient } from './services/openclawHub.js';
+import { addWorkspaceClient, broadcastWorkspaceUpdate, removeWorkspaceClient } from './services/workspaceHub.js';
+import { isLocalWorkspaceEnabled, workspaceStore } from './services/workspaceStore.js';
 import { isLocalSocket, verifyOpenClawToken } from './middleware/openclawAuth.js';
 
 export const createApp = (): express.Express => {
@@ -44,13 +47,19 @@ export const createApp = (): express.Express => {
     windowMs: config.RATE_LIMIT_WINDOW_MS,
     max: config.RATE_LIMIT_MAX_REQUESTS,
     message: 'Too many requests from this IP, please try again later.',
-    skip: (req) => req.path.startsWith('/v1/openclaw'),
+    skip: (req) => req.path.startsWith('/v1/openclaw') || req.path.startsWith('/v1/workspace'),
   });
 
   const openclawLimiter = rateLimit({
     windowMs: 60 * 1000, // 1 minute
     max: 120,
     message: 'Too many OpenClaw requests, please try again later.',
+  });
+
+  const workspaceLimiter = rateLimit({
+    windowMs: 60 * 1000, // 1 minute
+    max: 300,
+    message: 'Too many workspace sync requests, please try again later.',
   });
 
   const authLimiter = rateLimit({
@@ -61,6 +70,7 @@ export const createApp = (): express.Express => {
 
   app.use('/api/v1/auth', authLimiter);
   app.use('/api/v1/openclaw', openclawLimiter);
+  app.use('/api/v1/workspace', workspaceLimiter);
   app.use('/api', limiter);
 
   // Body parsing middleware
@@ -98,6 +108,9 @@ export const createApp = (): express.Express => {
   // OpenClaw command API (local integration)
   app.use('/api/v1/openclaw', openclawRoutes);
 
+  // Local workspace JSON sync API (zero-DB shared store for T3 Code MCP)
+  app.use('/api/v1/workspace', workspaceRoutes);
+
   // Error handling middleware
   app.use((err: any, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
     console.error('Error:', err);
@@ -117,9 +130,10 @@ export const createApp = (): express.Express => {
 
 export const createServer = (app: express.Express = createApp()) => {
   const server = http.createServer(app);
-  const wss = new WebSocketServer({ server, path: '/api/v1/openclaw/ws' });
+  const openclawWss = new WebSocketServer({ noServer: true });
+  const workspaceWss = new WebSocketServer({ noServer: true });
 
-  wss.on('connection', (socket, request) => {
+  openclawWss.on('connection', (socket, request) => {
     try {
       const url = new URL(request.url || '', `http://${request.headers.host || 'localhost'}`);
       const projectId = url.searchParams.get('projectId');
@@ -180,7 +194,53 @@ export const createServer = (app: express.Express = createApp()) => {
     }
   });
 
-  return { app, server, wss };
+  workspaceWss.on('connection', (socket, request) => {
+    const remoteAddress = request.socket?.remoteAddress || null;
+    if (!isLocalWorkspaceEnabled() || !isLocalSocket(remoteAddress)) {
+      socket.close(4403, 'Forbidden');
+      return;
+    }
+
+    addWorkspaceClient(socket);
+    socket.send(
+      JSON.stringify({
+        type: 'workspace_connected',
+        storePath: workspaceStore.getStorePath(),
+      })
+    );
+
+    socket.on('close', () => {
+      removeWorkspaceClient(socket);
+    });
+  });
+
+  server.on('upgrade', (request, socket, head) => {
+    try {
+      const url = new URL(request.url || '', `http://${request.headers.host || 'localhost'}`);
+      if (url.pathname === '/api/v1/openclaw/ws') {
+        openclawWss.handleUpgrade(request, socket, head, (ws) => {
+          openclawWss.emit('connection', ws, request);
+        });
+        return;
+      }
+      if (url.pathname === '/api/v1/workspace/ws') {
+        if (!isLocalWorkspaceEnabled() || !isLocalSocket(request.socket?.remoteAddress)) {
+          socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+          socket.destroy();
+          return;
+        }
+        workspaceWss.handleUpgrade(request, socket, head, (ws) => {
+          workspaceWss.emit('connection', ws, request);
+        });
+        return;
+      }
+      socket.destroy();
+    } catch {
+      socket.destroy();
+    }
+  });
+
+  return { app, server, wss: openclawWss, workspaceWss };
 };
 
 const app = createApp();
@@ -197,6 +257,11 @@ const startServer = async () => {
     }
 
     const { server } = createServer(app);
+    if (isLocalWorkspaceEnabled()) {
+      workspaceStore.startWatching((meta) => {
+        broadcastWorkspaceUpdate(meta);
+      });
+    }
     server.listen(config.PORT, () => {
       console.log(`✅ Server running on port ${config.PORT}`);
       console.log(`📊 Environment: ${config.NODE_ENV}`);
@@ -205,6 +270,9 @@ const startServer = async () => {
       console.log(`🔗 Health Check: http://localhost:${config.PORT}/health`);
       console.log(`🛡️  Rate Limit: ${config.RATE_LIMIT_MAX_REQUESTS} requests per ${config.RATE_LIMIT_WINDOW_MS}ms`);
       console.log(`🔌 OpenClaw WS: ws://localhost:${config.PORT}/api/v1/openclaw/ws`);
+      if (isLocalWorkspaceEnabled()) {
+        console.log(`🔌 Local Workspace Sync: ws://localhost:${config.PORT}/api/v1/workspace/ws (${workspaceStore.getStorePath()})`);
+      }
     });
   } catch (error) {
     console.error('❌ Failed to start server:', error);

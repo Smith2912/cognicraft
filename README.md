@@ -21,7 +21,64 @@ Stop trying to hold an entire system architecture inside a linear chat thread or
 3. **Export as a one-shot Markdown spec** — Click **Settings → Export Plan as Markdown** to generate a cleanly categorized `.md` specification ready for humans or AI agents.
 4. **Ship in T3 Code or any IDE** — Drop the exported spec into a **T3 Code** thread/workspace to plan, execute, and verify end-to-end — or use it in **VS Code, Cursor, Windsurf, JetBrains IDEs, Neovim, Zed, Claude Code, Codex, GitHub Copilot**, or any Markdown-friendly tool.
 
-> **Note:** Local HTTP/WebSocket automation (compatible with T3 Code local scripts, OpenClaw, or custom IDE integrations) is completely **optional** and disabled by default unless you configure `OPENCLAW_TOKEN`.
+> **Note:** Local HTTP/WebSocket automation (OpenClaw) is completely **optional** and disabled by default unless you configure `OPENCLAW_TOKEN`. Native **T3 Code MCP integration** works zero-DB out of the box via `~/.cognicraft/store.json` or repo-local `.cognicraft/plan.json`.
+
+---
+
+## T3 Code Native MCP Integration
+
+CogniCraft ships a self-contained **Model Context Protocol (MCP) server** ([`mcp-server/`](./mcp-server)) giving T3 Code agents (main + delegated subagents) and any MCP-compatible IDE full read/write access to your architecture graphs, task statuses, and specs — with **zero PostgreSQL required**.
+
+```text
+T3 Code Agents (main + subagents)
+        │  MCP stdio (19 tools + 3 resources)
+        ▼
+┌────────────────────────────┐
+│      cognicraft-mcp        │  (mcp-server/dist/index.js)
+└─────────────┬──────────────┘
+              │  atomic JSON writes (~/.cognicraft/store.json or <repo>/.cognicraft/plan.json)
+              ▼
+┌────────────────────────────┐    WebSocket live sync    ┌─────────────────────────┐
+│ Backend /api/v1/workspace  │ ◄───────────────────────► │ Obsidian Studio UI      │
+│ (loopback-only, no DB)     │    (fs.watch + originId)  │ (● MCP Live indicator)  │
+└────────────────────────────┘                           └─────────────────────────┘
+```
+
+### Build & Register in T3 Code
+
+```bash
+cd mcp-server
+npm install
+npm run build
+```
+
+Register the server in T3 Code (via `t3_mcp_server_update` or MCP config):
+
+```json
+{
+  "name": "cognicraft",
+  "server": {
+    "enabled": true,
+    "command": "node",
+    "args": ["/absolute/path/to/cognicraft/mcp-server/dist/index.js"]
+  }
+}
+```
+
+- **Shared live Studio board:** Omit `workspacePath` (defaults to `~/.cognicraft/store.json`, override with `COGNICRAFT_STORE_PATH`). When the backend runs (`npm run dev` in `backend/`), edits made by agents stream live to the browser UI with an **`● MCP Live`** badge, and UI edits sync right back.
+- **Git-versioned repo board:** Pass `workspacePath: "/path/to/repo"` on any tool call to target `<repo>/.cognicraft/plan.json`.
+- **Companion agent skill:** See [`skills/cognicraft/SKILL.md`](./skills/cognicraft/SKILL.md) for recommended multi-agent planning & `get_ready_tasks` conventions.
+
+### MCP Tools (19) & Resources (3)
+
+| Group | Tools |
+| --- | --- |
+| **Projects** | `list_projects`, `get_project`, `create_project`, `update_project`, `delete_project` |
+| **Read & Dispatch** | `get_canvas`, `get_node`, `search_nodes`, `get_ready_tasks` |
+| **Graph Mutations** | `create_node`, `update_node`, `delete_node`, `create_subtasks`, `create_edge`, `delete_edge`, `bulk_apply` (supports `ref` aliases + `autoLayout`), `auto_layout` |
+| **Specs** | `export_markdown_spec`, `import_markdown_spec` |
+
+Resources: `cognicraft://projects`, `cognicraft://project/{projectId}/canvas`, `cognicraft://project/{projectId}/spec.md`.
 
 ---
 
@@ -170,6 +227,9 @@ npm run typecheck && npm test && npm run build
 
 # Backend
 cd backend && npm run typecheck && npm test && npm run build
+
+# MCP Server
+cd mcp-server && npm run typecheck && npm test && npm run build
 ```
 
 ---
@@ -185,8 +245,12 @@ cognicraft/
 ├── services/                # API client, auth, DTO mappers, layout, Markdown export, persistence, URL/UUID utils
 ├── tests/                   # Frontend Vitest suites
 ├── backend/
-│   ├── src/                 # Express server, routes, Sequelize models, OpenClaw hub, migrations runner
+│   ├── src/                 # Express server, routes, Sequelize models, workspace & OpenClaw hubs, migrations
 │   └── tests/               # Backend Vitest + Supertest suites
+├── mcp-server/
+│   ├── src/                 # cognicraft-mcp stdio server (19 tools, 3 resources, atomic JSON store, layout, Markdown I/O)
+│   └── tests/               # MCP InMemoryTransport integration suite
+├── skills/cognicraft/       # Companion T3 Code agent workflow skill (SKILL.md)
 ├── docs/                    # Setup guides, architecture notes, and screenshots
 └── .github/                 # CI workflow, Dependabot config, issue & PR templates
 ```

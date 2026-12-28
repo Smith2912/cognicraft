@@ -14,6 +14,7 @@ import {
   projectService,
   projectRepository,
   openclawService,
+  workspaceSyncService,
   apiClient,
   generateUuid,
   type Project as BackendProject,
@@ -69,6 +70,14 @@ const App: React.FC<AppProps> = ({ authState }) => {
   const [currentProjectId, setCurrentProjectId] = useState<string | null>(null);
   const [projectsInitialized, setProjectsInitialized] = useState<boolean>(false);
   const [loadedProjectId, setLoadedProjectId] = useState<string | null>(null);
+  const [isWorkspaceSyncActive, setIsWorkspaceSyncActive] = useState<boolean>(false);
+  const isWorkspaceSyncActiveRef = useRef<boolean>(false);
+  const lastSyncedWorkspaceHashRef = useRef<Map<string, string>>(new Map());
+  const workspaceSaveTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    isWorkspaceSyncActiveRef.current = isWorkspaceSyncActive;
+  }, [isWorkspaceSyncActive]);
   
   const [appState, dispatch] = useReducer(appReducer, undefined, createInitialAppState);
   const { nodes, edges, selectedNodeIds, selectedEdgeId, history, historyIndex } = appState;
@@ -309,6 +318,55 @@ const App: React.FC<AppProps> = ({ authState }) => {
         }
       }
       
+      // Load from local workspace JSON store when MCP sync backend is active (no Postgres required)
+      if (!isAuthenticated && isOnline && isWorkspaceSyncActiveRef.current) {
+        try {
+          const remoteCanvas = await workspaceSyncService.getCanvas(projectId);
+          const remoteNodes: NodeData[] = (remoteCanvas.nodes || []).map((node: NodeData) => ({
+            ...node,
+            width: node.width || NODE_WIDTH,
+            height: node.height || NODE_HEIGHT,
+            tags: Array.isArray(node.tags) ? node.tags : [],
+            iconId: node.iconId || 'github',
+            githubIssueUrl: node.githubIssueUrl || undefined,
+          }));
+          const remoteEdges: EdgeData[] = remoteCanvas.edges || [];
+          const localSnapshot = projectRepository.loadProjectSnapshot(projectId);
+          const initialChat: ChatMessage[] =
+            localSnapshot.chatMessages && localSnapshot.chatMessages.length > 0
+              ? localSnapshot.chatMessages
+              : [{
+                  id: generateId('ai-greet'),
+                  sender: 'ai',
+                  text: "Hello! I'm your AI planning assistant. How can I help you structure your project today?",
+                  timestamp: Date.now(),
+                }];
+
+          lastSyncedWorkspaceHashRef.current.set(
+            projectId,
+            JSON.stringify({ nodes: remoteNodes, edges: remoteEdges })
+          );
+          dispatch({
+            type: 'INIT_PROJECT_STATE',
+            payload: {
+              nodes: remoteNodes,
+              edges: remoteEdges,
+              selectedNodeIds: [],
+              selectedEdgeId: null,
+              history: [{ nodes: remoteNodes, edges: remoteEdges, selectedNodeIds: [], selectedEdgeId: null }],
+              historyIndex: 0,
+            },
+          });
+          setChatMessages(initialChat.map(m => ({ ...m, isProcessing: false })));
+          setConnectingInfo(null);
+          setLoadedProjectId(projectId);
+          if (canvasRef.current) canvasRef.current.fitView(remoteNodes);
+          return;
+        } catch (error) {
+          console.warn('[App] Failed to load project from local workspace store, falling back to localStorage:', error);
+        }
+      }
+
       // Load from ProjectRepository (localStorage)
       let snapshot = projectRepository.loadProjectSnapshot(projectId);
 
@@ -457,7 +515,50 @@ const App: React.FC<AppProps> = ({ authState }) => {
         loadedProjects = Array.from(merged.values());
       }
 
+      let workspaceEnabled = false;
+      if (!isAuthenticated && navigator.onLine) {
+        const wsStatus = await workspaceSyncService.checkStatus();
+        if (wsStatus?.enabled && isMounted) {
+          workspaceEnabled = true;
+          try {
+            let wsProjects = await workspaceSyncService.listProjects();
+            if (wsProjects.length === 0 && loadedProjects.length > 0) {
+              for (const localProject of loadedProjects) {
+                const snap = projectRepository.loadProjectSnapshot(localProject.id);
+                await workspaceSyncService.createProject({
+                  id: localProject.id,
+                  name: localProject.name,
+                  ownerUsername: localProject.ownerUsername,
+                  githubRepoUrl: localProject.githubRepoUrl || undefined,
+                  teamMembers: localProject.teamMembers,
+                  teamMemberUsernames: localProject.teamMemberUsernames,
+                  nodes: snap.nodes || [],
+                  edges: snap.edges || [],
+                });
+              }
+              wsProjects = await workspaceSyncService.listProjects();
+            }
+            if (wsProjects.length > 0) {
+              loadedProjects = wsProjects.map((p) => ({
+                id: p.id,
+                name: p.name,
+                ownerUsername: p.ownerUsername || 'local',
+                createdAt: p.createdAt,
+                githubRepoUrl: p.githubRepoUrl || '',
+                teamMemberUsernames: p.teamMemberUsernames || [],
+                teamMembers: p.teamMembers || [],
+              }));
+            }
+          } catch (error) {
+            console.warn('[App] Failed to initialize local workspace sync:', error);
+            workspaceEnabled = false;
+          }
+        }
+      }
+
       if (!isMounted) return;
+      isWorkspaceSyncActiveRef.current = workspaceEnabled;
+      setIsWorkspaceSyncActive(workspaceEnabled);
 
       let activeProjectId = savedCurrentProjectId;
       if (loadedProjects.length > 0) {
@@ -474,6 +575,17 @@ const App: React.FC<AppProps> = ({ authState }) => {
           githubRepoUrl: '',
           teamMemberUsernames: [],
         };
+        if (workspaceEnabled) {
+          try {
+            await workspaceSyncService.createProject({
+              id: newProject.id,
+              name: newProject.name,
+              ownerUsername: newProject.ownerUsername,
+            });
+          } catch {
+            // keep local project fallback
+          }
+        }
         setProjects([newProject]);
         activeProjectId = newProject.id;
       }
@@ -515,6 +627,26 @@ const App: React.FC<AppProps> = ({ authState }) => {
         hasBackendProject: !!backendProjects.find(p => p.id === currentProjectId),
       }
     );
+
+    if (!isAuthenticated && isOnline && isWorkspaceSyncActive) {
+      const hash = JSON.stringify({ nodes, edges });
+      if (lastSyncedWorkspaceHashRef.current.get(currentProjectId) !== hash) {
+        if (workspaceSaveTimerRef.current !== null) {
+          window.clearTimeout(workspaceSaveTimerRef.current);
+        }
+        workspaceSaveTimerRef.current = window.setTimeout(() => {
+          workspaceSaveTimerRef.current = null;
+          workspaceSyncService
+            .saveCanvas(currentProjectId, nodes, edges)
+            .then(() => {
+              lastSyncedWorkspaceHashRef.current.set(currentProjectId, hash);
+            })
+            .catch(() => {
+              // ignore transient sync failures
+            });
+        }, 600);
+      }
+    }
   }, [
     nodes,
     edges,
@@ -527,8 +659,83 @@ const App: React.FC<AppProps> = ({ authState }) => {
     loadedProjectId,
     isAuthenticated,
     isOnline,
+    isWorkspaceSyncActive,
     backendProjects,
   ]);
+
+  // Subscribe to live external updates from cognicraft-mcp / local workspace JSON store
+  useEffect(() => {
+    if (!isWorkspaceSyncActive || isAuthenticated) return;
+
+    const disconnect = workspaceSyncService.connectWebSocket(async (event) => {
+      try {
+        const wsProjects = await workspaceSyncService.listProjects();
+        setProjects(
+          wsProjects.map((p) => ({
+            id: p.id,
+            name: p.name,
+            ownerUsername: p.ownerUsername || 'local',
+            createdAt: p.createdAt,
+            githubRepoUrl: p.githubRepoUrl || '',
+            teamMemberUsernames: p.teamMemberUsernames || [],
+            teamMembers: p.teamMembers || [],
+          }))
+        );
+
+        const activeId = currentProjectId;
+        if (!activeId) return;
+        const stillExists = wsProjects.some((p) => p.id === activeId);
+        if (!stillExists) {
+          if (wsProjects.length > 0) {
+            setCurrentProjectId(wsProjects[0].id);
+            loadProjectDataRef.current(wsProjects[0].id);
+          }
+          return;
+        }
+        if (event.projectIds?.length > 0 && !event.projectIds.includes(activeId)) {
+          return;
+        }
+
+        const remoteCanvas = await workspaceSyncService.getCanvas(activeId);
+        const remoteNodes: NodeData[] = (remoteCanvas.nodes || []).map((node: NodeData) => ({
+          ...node,
+          width: node.width || NODE_WIDTH,
+          height: node.height || NODE_HEIGHT,
+          tags: Array.isArray(node.tags) ? node.tags : [],
+          iconId: node.iconId || 'github',
+          githubIssueUrl: node.githubIssueUrl || undefined,
+        }));
+        const remoteEdges: EdgeData[] = remoteCanvas.edges || [];
+        const remoteHash = JSON.stringify({ nodes: remoteNodes, edges: remoteEdges });
+        if (lastSyncedWorkspaceHashRef.current.get(activeId) === remoteHash) {
+          return;
+        }
+        lastSyncedWorkspaceHashRef.current.set(activeId, remoteHash);
+        dispatch({
+          type: 'INIT_PROJECT_STATE',
+          payload: {
+            nodes: remoteNodes,
+            edges: remoteEdges,
+            selectedNodeIds: [],
+            selectedEdgeId: null,
+            history: [{ nodes: remoteNodes, edges: remoteEdges, selectedNodeIds: [], selectedEdgeId: null }],
+            historyIndex: 0,
+          },
+        });
+        pushToast('info', 'Canvas synced', 'Updated by connected MCP / workspace client.');
+      } catch (error) {
+        console.warn('[App] Failed to apply live workspace update:', error);
+      }
+    });
+
+    return () => {
+      disconnect();
+      if (workspaceSaveTimerRef.current !== null) {
+        window.clearTimeout(workspaceSaveTimerRef.current);
+        workspaceSaveTimerRef.current = null;
+      }
+    };
+  }, [isWorkspaceSyncActive, isAuthenticated, currentProjectId, pushToast]);
 
   useEffect(() => {
     if (!projectsInitialized) return;
@@ -1550,7 +1757,7 @@ const App: React.FC<AppProps> = ({ authState }) => {
         // Update backend projects list
         setBackendProjects(prev => [...prev, backendProject]);
       } else {
-        // Create locally only
+        // Create locally (and mirror to MCP workspace store when active)
         newProject = {
           id: generateId('project'),
           name: projectName.trim(),
@@ -1559,6 +1766,13 @@ const App: React.FC<AppProps> = ({ authState }) => {
           githubRepoUrl: '',
           teamMemberUsernames: [],
         };
+        if (isOnline && isWorkspaceSyncActive) {
+          await workspaceSyncService.createProject({
+            id: newProject.id,
+            name: newProject.name,
+            ownerUsername: newProject.ownerUsername,
+          });
+        }
       }
       
       setProjects(prev => [...prev, newProject]);
@@ -1599,6 +1813,12 @@ const App: React.FC<AppProps> = ({ authState }) => {
             console.error('[App] Failed to delete backend project:', error);
             pushToast('error', 'Delete failed', 'Unable to delete the project from the server.');
             return;
+          }
+        } else if (!isAuthenticated && isOnline && isWorkspaceSyncActive) {
+          try {
+            await workspaceSyncService.deleteProject(projectId);
+          } catch (error) {
+            console.warn('[App] Failed to delete project from local workspace store:', error);
           }
         }
 
@@ -1660,8 +1880,14 @@ const App: React.FC<AppProps> = ({ authState }) => {
         console.error('[App] Failed to update backend project:', error);
         pushToast('error', 'Update failed', 'Unable to update the project on the server.');
       }
+    } else if (!isAuthenticated && isOnline && isWorkspaceSyncActive) {
+      try {
+        await workspaceSyncService.updateProject(projectId, updates);
+      } catch (error) {
+        console.warn('[App] Failed to update project in local workspace store:', error);
+      }
     }
-  }, [isAuthenticated, isOnline, backendProjects, projects, pushToast]);
+  }, [isAuthenticated, isOnline, isWorkspaceSyncActive, backendProjects, projects, pushToast]);
 
   const currentProject = projects.find(p => p.id === currentProjectId);
   const currentProjectName = currentProject?.name || "";
@@ -1867,6 +2093,7 @@ const App: React.FC<AppProps> = ({ authState }) => {
                     onClearCanvas={handleClearCanvas}
                     nodesCount={nodes.length}
                     edgesCount={edges.length}
+                    isWorkspaceSyncActive={isWorkspaceSyncActive}
                   />
                 </>
               ) : (
