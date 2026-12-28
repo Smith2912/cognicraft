@@ -23,7 +23,7 @@ describe('cognicraft-mcp server', () => {
 
     const mcpServer = createCogniCraftMcpServer({ defaultStorePath: storePath });
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
-    client = new Client({ name: 'test-client', version: '1.0.0' });
+    client = new Client({ name: 'test-client', version: '1.1.0' });
 
     await Promise.all([mcpServer.connect(serverTransport), client.connect(clientTransport)]);
     serverClose = async () => {
@@ -37,14 +37,16 @@ describe('cognicraft-mcp server', () => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  it('exposes all 19 tools and resources', async () => {
+  it('exposes all 26 tools and 4 resources/templates', async () => {
     const toolsResult = await client.listTools();
     const names = toolsResult.tools.map((t) => t.name).sort();
-    expect(names).toHaveLength(19);
+    expect(names).toHaveLength(26);
     expect(names).toEqual(
       [
         'auto_layout',
         'bulk_apply',
+        'claim_task',
+        'complete_task',
         'create_edge',
         'create_node',
         'create_project',
@@ -59,9 +61,14 @@ describe('cognicraft-mcp server', () => {
         'get_ready_tasks',
         'import_markdown_spec',
         'list_projects',
+        'list_proposals',
+        'propose_plan',
+        'release_task',
+        'review_proposal',
         'search_nodes',
         'update_node',
         'update_project',
+        'verify_node',
       ].sort()
     );
 
@@ -69,12 +76,10 @@ describe('cognicraft-mcp server', () => {
     expect(resourcesResult.resources.some((r) => r.uri === 'cognicraft://projects')).toBe(true);
 
     const templatesResult = await client.listResourceTemplates();
-    expect(templatesResult.resourceTemplates.map((t) => t.uriTemplate)).toContain(
-      'cognicraft://project/{projectId}/canvas'
-    );
-    expect(templatesResult.resourceTemplates.map((t) => t.uriTemplate)).toContain(
-      'cognicraft://project/{projectId}/spec.md'
-    );
+    const templates = templatesResult.resourceTemplates.map((t) => t.uriTemplate);
+    expect(templates).toContain('cognicraft://project/{projectId}/canvas');
+    expect(templates).toContain('cognicraft://project/{projectId}/spec.md');
+    expect(templates).toContain('cognicraft://project/{projectId}/proposals');
   });
 
   it('supports full project lifecycle, ref-linked bulk_apply, ready tasks, search, subtasks, and cascades', async () => {
@@ -175,7 +180,7 @@ describe('cognicraft-mcp server', () => {
       expect(edge.targetHandle).toBe('top');
     }
 
-    // Check ready tasks: schema (upstream stack=Done) and notes (no upstream) are ready; api/ui are blocked by upstream To Do
+    // Check ready tasks
     const readyBefore = parseToolJson(
       await client.callTool({ name: 'get_ready_tasks', arguments: { projectId: project.id } })
     );
@@ -288,6 +293,210 @@ describe('cognicraft-mcp server', () => {
       })
     );
     expect(deletedNode.removedEdges).toBe(5);
+  });
+
+  it('supports atomic task claiming, verification proof, completion wave unlocking, and proposal review gate', async () => {
+    const project = parseToolJson(
+      await client.callTool({
+        name: 'create_project',
+        arguments: { name: 'Agentic Control Plane' },
+      })
+    );
+
+    // Propose plan without mutating canvas
+    const proposalRes = parseToolJson(
+      await client.callTool({
+        name: 'propose_plan',
+        arguments: {
+          projectId: project.id,
+          title: 'Initial 2-node pipeline',
+          summary: 'Adds upstream builder and downstream deployer.',
+          proposedBy: 'architect-agent',
+          autoLayout: true,
+          operations: [
+            {
+              type: 'CREATE_NODE',
+              ref: 'build',
+              title: 'Build Service',
+              description: 'Compile and unit test.',
+              acceptanceCriteria: ['Typecheck passes', 'Unit tests pass'],
+            },
+            {
+              type: 'CREATE_NODE',
+              ref: 'deploy',
+              title: 'Deploy Service',
+              description: 'Roll out container.',
+            },
+            { type: 'CREATE_EDGE', sourceRef: 'build', targetRef: 'deploy' },
+          ],
+        },
+      })
+    );
+    expect(proposalRes.operationSummary.creates).toBe(2);
+    expect(proposalRes.operationSummary.edges).toBe(1);
+
+    // Canvas must still be empty before approval
+    const canvasBefore = parseToolJson(
+      await client.callTool({ name: 'get_canvas', arguments: { projectId: project.id } })
+    );
+    expect(canvasBefore.nodes).toHaveLength(0);
+
+    // Reject a separate proposal and verify canvas stays untouched
+    const rejectProp = parseToolJson(
+      await client.callTool({
+        name: 'propose_plan',
+        arguments: {
+          projectId: project.id,
+          title: 'Unwanted Extra Node',
+          proposedBy: 'rogue-agent',
+          operations: [{ type: 'CREATE_NODE', title: 'Should Not Exist' }],
+        },
+      })
+    );
+    const rejected = parseToolJson(
+      await client.callTool({
+        name: 'review_proposal',
+        arguments: {
+          projectId: project.id,
+          proposalId: rejectProp.proposal.id,
+          decision: 'reject',
+          reviewNote: 'Out of scope',
+        },
+      })
+    );
+    expect(rejected.proposal.status).toBe('rejected');
+
+    // Read proposals MCP resource
+    const proposalsResource = await client.readResource({
+      uri: `cognicraft://project/${project.id}/proposals`,
+    });
+    expect(JSON.parse((proposalsResource.contents[0] as any).text).total).toBe(2);
+
+    // Approve initial proposal
+    const approved = parseToolJson(
+      await client.callTool({
+        name: 'review_proposal',
+        arguments: {
+          projectId: project.id,
+          proposalId: proposalRes.proposal.id,
+          decision: 'approve',
+        },
+      })
+    );
+    expect(approved.proposal.status).toBe('approved');
+    expect(approved.nodeCount).toBe(2);
+    expect(approved.edgeCount).toBe(1);
+
+    const buildId = approved.refMap.build;
+
+    // Auto-claim next ready task
+    const claimed = parseToolJson(
+      await client.callTool({
+        name: 'claim_task',
+        arguments: {
+          projectId: project.id,
+          agentId: 'worker-1',
+          branch: 'feat/build',
+          threadId: 'thread-abc',
+        },
+      })
+    );
+    expect(claimed.claimed).toBe(true);
+    expect(claimed.node.id).toBe(buildId);
+    expect(claimed.node.status).toBe('In Progress');
+
+    // Second agent cannot claim same node
+    const conflict = parseToolJson(
+      await client.callTool({
+        name: 'claim_task',
+        arguments: { projectId: project.id, nodeId: buildId, agentId: 'worker-2' },
+      })
+    );
+    expect(conflict.claimed).toBe(false);
+    expect(conflict.reason).toBe('already_claimed');
+    expect(conflict.existingClaim.agentId).toBe('worker-1');
+
+    // Release as Blocked and verify blocker reason appended
+    const released = parseToolJson(
+      await client.callTool({
+        name: 'release_task',
+        arguments: {
+          projectId: project.id,
+          nodeId: buildId,
+          agentId: 'worker-1',
+          nextStatus: 'Blocked',
+          reason: 'Missing registry creds',
+        },
+      })
+    );
+    expect(released.node.claim).toBeUndefined();
+    expect(released.node.status).toBe('Blocked');
+    expect(released.node.description).toContain('Blocker: Missing registry creds');
+
+    // Re-claim and fail requireVerification gate before verifying
+    parseToolJson(
+      await client.callTool({
+        name: 'claim_task',
+        arguments: { projectId: project.id, nodeId: buildId, agentId: 'worker-1' },
+      })
+    );
+    const unverifiedErr = await client.callTool({
+      name: 'complete_task',
+      arguments: {
+        projectId: project.id,
+        nodeId: buildId,
+        agentId: 'worker-1',
+        requireVerification: true,
+      },
+    });
+    expect(unverifiedErr.isError).toBe(true);
+
+    // Record verification proof + mark criteria done
+    const verified = parseToolJson(
+      await client.callTool({
+        name: 'verify_node',
+        arguments: {
+          projectId: project.id,
+          nodeId: buildId,
+          status: 'passed',
+          summary: 'All build checks passed',
+          command: 'npm test',
+          verifiedBy: 'worker-1',
+          filesTouched: ['src/index.ts', 'tests/build.test.ts'],
+          markAllCriteriaDone: true,
+          prUrl: 'https://github.com/Smith2912/cognicraft/pull/99',
+        },
+      })
+    );
+    expect(verified.verification.status).toBe('passed');
+    expect(verified.acceptanceCriteria.every((c: any) => c.done)).toBe(true);
+
+    // Complete task and verify Deploy Service is returned in newlyUnlockedTasks
+    const completed = parseToolJson(
+      await client.callTool({
+        name: 'complete_task',
+        arguments: {
+          projectId: project.id,
+          nodeId: buildId,
+          agentId: 'worker-1',
+          requireVerification: true,
+        },
+      })
+    );
+    expect(completed.completedNode.status).toBe('Done');
+    expect(completed.completedNode.claim).toBeUndefined();
+    expect(completed.newlyUnlockedTasks.map((n: any) => n.title)).toEqual(['Deploy Service']);
+
+    // Verify Markdown export includes acceptance criteria and verification summary
+    const mdRes = await client.callTool({
+      name: 'export_markdown_spec',
+      arguments: { projectId: project.id },
+    });
+    const md = (mdRes.content as any)[0].text as string;
+    expect(md).toContain('Acceptance Criteria:');
+    expect(md).toContain('[x] Typecheck passes');
+    expect(md).toContain('Verification: **PASSED**');
+    expect(md).toContain('`npm test`');
   });
 
   it('rejects unsafe URLs and supports repo-local workspacePath targeting', async () => {

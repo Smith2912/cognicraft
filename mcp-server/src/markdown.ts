@@ -61,10 +61,33 @@ const renderNodeMarkdownRecursive = (
     markdown += `${indent}  - GitHub Issue: [View Issue](${node.githubIssueUrl})\n`;
   }
 
+  if (node.claim) {
+    const branchNote = node.claim.branch ? ` (branch: \`${node.claim.branch}\`)` : '';
+    markdown += `${indent}  - Claimed by: \`${node.claim.agentId}\`${branchNote}\n`;
+  }
+
   if (node.description) {
     node.description.split('\n').forEach((line) => {
       markdown += `${indent}  > ${line}\n`;
     });
+  }
+
+  if (node.acceptanceCriteria && node.acceptanceCriteria.length > 0) {
+    markdown += `${indent}  - Acceptance Criteria:\n`;
+    node.acceptanceCriteria.forEach((criterion) => {
+      markdown += `${indent}    - [${criterion.done ? 'x' : ' '}] ${criterion.text}\n`;
+    });
+  }
+
+  if (node.verification) {
+    const statusLabel = node.verification.status.toUpperCase();
+    const parts: string[] = [];
+    if (node.verification.summary) parts.push(node.verification.summary);
+    if (node.verification.command) parts.push(`\`${node.verification.command}\``);
+    if (node.verification.filesTouched && node.verification.filesTouched.length > 0) {
+      parts.push(`files: ${node.verification.filesTouched.join(', ')}`);
+    }
+    markdown += `${indent}  - Verification: **${statusLabel}**${parts.length ? ` — ${parts.join(' · ')}` : ''}\n`;
   }
 
   const childEdges = allEdges.filter((edge) => edge.sourceId === node.id);

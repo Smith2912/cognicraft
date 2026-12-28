@@ -151,8 +151,50 @@ router.get('/projects/:projectId/canvas', (req, res) => {
     },
     nodes: project.nodes,
     edges: project.edges,
+    proposals: project.proposals || [],
     updatedAt: project.updatedAt,
   });
+});
+
+router.get('/projects/:projectId/proposals', (req, res) => {
+  const proposals = workspaceStore.listProposals(req.params.projectId);
+  if (proposals === null) {
+    return res.status(404).json({ error: 'Not Found', message: 'Project not found' });
+  }
+  return res.json({ proposals });
+});
+
+router.post('/projects/:projectId/proposals/:proposalId/review', (req, res) => {
+  const { projectId, proposalId } = req.params;
+  const { decision, reviewNote, originClientId } = req.body || {};
+
+  if (decision !== 'approve' && decision !== 'reject') {
+    return res.status(400).json({
+      error: 'Bad Request',
+      message: 'decision must be "approve" or "reject"',
+    });
+  }
+
+  try {
+    const result = workspaceStore.reviewProposal(projectId, proposalId, {
+      decision,
+      reviewNote: typeof reviewNote === 'string' ? reviewNote : undefined,
+    });
+    if (!result) {
+      return res.status(404).json({ error: 'Not Found', message: 'Project or proposal not found' });
+    }
+
+    broadcastWorkspaceUpdate({
+      updatedAt: result.updatedAt,
+      projectIds: [projectId],
+      originClientId: typeof originClientId === 'string' ? originClientId : undefined,
+    });
+
+    return res.json(result);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : 'Failed to review proposal';
+    return res.status(409).json({ error: 'Conflict', message });
+  }
 });
 
 router.put('/projects/:projectId/canvas', (req, res) => {

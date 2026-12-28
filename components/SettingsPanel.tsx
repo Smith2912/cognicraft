@@ -15,7 +15,7 @@ import {
   XMarkIcon,
   ArrowUpRightIcon,
 } from './icons';
-import { User, Project, AiAction } from '../types';
+import { User, Project, AiAction, PlanProposal } from '../types';
 import { isSafeHttpUrl } from '../services/urlUtils';
 
 type SettingsTab = 'projects' | 'export' | 'account' | 'automation';
@@ -58,6 +58,8 @@ interface SettingsPanelProps {
   pendingAiActions: Array<{ id: string; projectId: string; actions: AiAction[] }>;
   onApplyPendingAiAction: (pendingId: string) => void;
   onDismissPendingAiAction: (pendingId: string) => void;
+  workspaceProposals?: PlanProposal[];
+  onReviewWorkspaceProposal?: (proposalId: string, decision: 'approve' | 'reject') => void;
 }
 
 const SPEC_CONVENTIONS = [
@@ -92,6 +94,8 @@ const SettingsPanel = ({
   pendingAiActions,
   onApplyPendingAiAction,
   onDismissPendingAiAction,
+  workspaceProposals = [],
+  onReviewWorkspaceProposal,
 }: SettingsPanelProps): React.JSX.Element | null => {
   const [activeTab, setActiveTab] = useState<SettingsTab>('projects');
   const [githubUsername, setGithubUsername] = useState('');
@@ -570,6 +574,43 @@ const SettingsPanel = ({
                   </div>
                 </div>
 
+                {workspaceProposals.filter((p) => p.status === 'pending').length > 0 && onReviewWorkspaceProposal && (
+                  <div className="p-4 rounded-xl bg-amber-500/8 border border-amber-500/25 space-y-3">
+                    <div className="text-[11px] font-semibold uppercase tracking-wider text-amber-300">
+                      Pending MCP Plan Proposals ({workspaceProposals.filter((p) => p.status === 'pending').length})
+                    </div>
+                    {workspaceProposals
+                      .filter((p) => p.status === 'pending')
+                      .map((proposal) => (
+                        <div key={proposal.id} className="p-3 rounded-lg bg-[#12141B] border border-white/[0.08] space-y-2">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-[12.5px] font-semibold text-[#F3F4F6] truncate">{proposal.title}</span>
+                            <span className="font-mono text-[10px] text-[#7E8799] flex-shrink-0">by {proposal.proposedBy}</span>
+                          </div>
+                          {proposal.summary && (
+                            <p className="text-[11.5px] text-[#9CA3B2]">{proposal.summary}</p>
+                          )}
+                          <div className="flex items-center gap-2 pt-1">
+                            <button
+                              type="button"
+                              onClick={() => onReviewWorkspaceProposal(proposal.id, 'approve')}
+                              className="px-3 py-1 rounded-md bg-[#F3F4F6] text-[#0B0C0F] text-[11.5px] font-semibold hover:bg-white"
+                            >
+                              Approve &amp; Apply
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => onReviewWorkspaceProposal(proposal.id, 'reject')}
+                              className="px-3 py-1 rounded-md bg-rose-500/12 border border-rose-500/25 text-rose-300 hover:bg-rose-500/20 text-[11.5px]"
+                            >
+                              Reject
+                            </button>
+                          </div>
+                        </div>
+                      ))}
+                  </div>
+                )}
+
                 <div className="p-4 rounded-xl bg-[#161820] border border-white/[0.07] space-y-2.5">
                   <div className="text-[11px] font-medium uppercase tracking-wider text-[#7E8799]">
                     Smart Spec Section Conventions
@@ -730,6 +771,43 @@ const SettingsPanel = ({
                         </div>
                       </div>
                     ))}
+                  </div>
+                )}
+
+                {workspaceProposals.filter((p) => p.status === 'pending').length > 0 && onReviewWorkspaceProposal && (
+                  <div className="p-4 rounded-xl bg-amber-500/8 border border-amber-500/25 space-y-3">
+                    <div className="text-[11px] font-semibold uppercase tracking-wider text-amber-300">
+                      Pending MCP Plan Proposals ({workspaceProposals.filter((p) => p.status === 'pending').length})
+                    </div>
+                    {workspaceProposals
+                      .filter((p) => p.status === 'pending')
+                      .map((proposal) => (
+                        <div key={proposal.id} className="p-3 rounded-lg bg-[#12141B] border border-white/[0.08] space-y-2">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-[12.5px] font-semibold text-[#F3F4F6] truncate">{proposal.title}</span>
+                            <span className="font-mono text-[10px] text-[#7E8799] flex-shrink-0">by {proposal.proposedBy}</span>
+                          </div>
+                          {proposal.summary && (
+                            <p className="text-[11.5px] text-[#9CA3B2]">{proposal.summary}</p>
+                          )}
+                          <div className="flex items-center gap-2 pt-1">
+                            <button
+                              type="button"
+                              onClick={() => onReviewWorkspaceProposal(proposal.id, 'approve')}
+                              className="px-3 py-1 rounded-md bg-[#F3F4F6] text-[#0B0C0F] text-[11.5px] font-semibold hover:bg-white"
+                            >
+                              Approve &amp; Apply
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => onReviewWorkspaceProposal(proposal.id, 'reject')}
+                              className="px-3 py-1 rounded-md bg-rose-500/12 border border-rose-500/25 text-rose-300 hover:bg-rose-500/20 text-[11.5px]"
+                            >
+                              Reject
+                            </button>
+                          </div>
+                        </div>
+                      ))}
                   </div>
                 )}
 

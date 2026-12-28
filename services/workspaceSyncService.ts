@@ -1,7 +1,7 @@
 import { apiClient, ApiResponse } from './apiClient.js';
 import { API_CONFIG } from './config.js';
 import { generateUuid } from './id.js';
-import { EdgeData, NodeData, Project } from '../types.js';
+import { EdgeData, NodeData, PlanProposal, Project } from '../types.js';
 
 export interface WorkspaceStatus {
   enabled: boolean;
@@ -87,15 +87,51 @@ class WorkspaceSyncService {
 
   async getCanvas(
     projectId: string
-  ): Promise<{ project: WorkspaceProjectSummary; nodes: NodeData[]; edges: EdgeData[]; updatedAt: number }> {
+  ): Promise<{
+    project: WorkspaceProjectSummary;
+    nodes: NodeData[];
+    edges: EdgeData[];
+    proposals: PlanProposal[];
+    updatedAt: number;
+  }> {
     const response: ApiResponse<{
       project: WorkspaceProjectSummary;
       nodes: NodeData[];
       edges: EdgeData[];
+      proposals?: PlanProposal[];
       updatedAt: number;
     }> = await apiClient.get(`/api/v1/workspace/projects/${encodeURIComponent(projectId)}/canvas`, {
       _silent: true,
     });
+    return {
+      ...response.data,
+      proposals: Array.isArray(response.data?.proposals) ? response.data.proposals : [],
+    };
+  }
+
+  async reviewProposal(
+    projectId: string,
+    proposalId: string,
+    decision: 'approve' | 'reject',
+    reviewNote?: string
+  ): Promise<{
+    proposal: PlanProposal;
+    nodes: NodeData[];
+    edges: EdgeData[];
+    proposals: PlanProposal[];
+    updatedAt: number;
+  }> {
+    const response: ApiResponse<{
+      proposal: PlanProposal;
+      nodes: NodeData[];
+      edges: EdgeData[];
+      proposals: PlanProposal[];
+      updatedAt: number;
+    }> = await apiClient.post(
+      `/api/v1/workspace/projects/${encodeURIComponent(projectId)}/proposals/${encodeURIComponent(proposalId)}/review`,
+      { decision, reviewNote, originClientId: this.clientId },
+      { _silent: true }
+    );
     return response.data;
   }
 

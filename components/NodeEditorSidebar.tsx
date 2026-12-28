@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useCallback } from 'react';
-import { NodeData, NodeStatus } from '../types';
+import { AcceptanceCriterion, NodeData, NodeStatus } from '../types';
 import { NODE_STATUS_CONFIG } from '../constants';
 import { getAiProvider } from '../services/aiProvider';
 import { buildNodeDescriptionPrompt, buildSubtaskPrompt } from '../services/aiPrompts';
@@ -37,6 +37,8 @@ const NodeEditorSidebar = ({
   const [selectedIconId, setSelectedIconId] = useState<string>('github');
   const [githubIssueUrl, setGithubIssueUrl] = useState<string>('');
   const [showPresets, setShowPresets] = useState(false);
+  const [showAgentDetails, setShowAgentDetails] = useState(false);
+  const [newCriterionInput, setNewCriterionInput] = useState('');
   const [isLoadingDescription, setIsLoadingDescription] = useState(false);
   const [isLoadingSubtasks, setIsLoadingSubtasks] = useState(false);
   const aiProvider = getAiProvider();
@@ -50,6 +52,14 @@ const NodeEditorSidebar = ({
       setSelectedIconId(node.iconId || 'github');
       setGithubIssueUrl(node.githubIssueUrl || '');
       setCurrentTagInput('');
+      setNewCriterionInput('');
+      setShowAgentDetails(
+        Boolean(
+          node.claim ||
+            (node.acceptanceCriteria && node.acceptanceCriteria.length > 0) ||
+            node.verification
+        )
+      );
     }
   }, [node]);
 
@@ -208,6 +218,45 @@ const NodeEditorSidebar = ({
     const issueTitle = encodeURIComponent(trimmedTitle);
     const issueBody = encodeURIComponent(description || `Task details for: ${trimmedTitle}`);
     window.open(`${repoUrl}issues/new?title=${issueTitle}&body=${issueBody}`, '_blank', 'noopener,noreferrer');
+  };
+
+  const handleToggleCriterion = (criterionId: string) => {
+    if (!node) return;
+    const updated: AcceptanceCriterion[] = (node.acceptanceCriteria || []).map((c) =>
+      c.id === criterionId ? { ...c, done: !c.done } : c
+    );
+    onUpdateNode({ ...node, title, description, status, tags, iconId: selectedIconId, githubIssueUrl: githubIssueUrl.trim(), acceptanceCriteria: updated });
+  };
+
+  const handleAddCriterion = () => {
+    const text = newCriterionInput.trim();
+    if (!node || !text) return;
+    const next: AcceptanceCriterion[] = [
+      ...(node.acceptanceCriteria || []),
+      { id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`, text, done: false },
+    ];
+    setNewCriterionInput('');
+    onUpdateNode({ ...node, title, description, status, tags, iconId: selectedIconId, githubIssueUrl: githubIssueUrl.trim(), acceptanceCriteria: next });
+  };
+
+  const handleRemoveCriterion = (criterionId: string) => {
+    if (!node) return;
+    const next = (node.acceptanceCriteria || []).filter((c) => c.id !== criterionId);
+    onUpdateNode({ ...node, title, description, status, tags, iconId: selectedIconId, githubIssueUrl: githubIssueUrl.trim(), acceptanceCriteria: next });
+  };
+
+  const handleReleaseClaim = () => {
+    if (!node) return;
+    onUpdateNode({
+      ...node,
+      title,
+      description,
+      status: NodeStatus.ToDo,
+      tags,
+      iconId: selectedIconId,
+      githubIssueUrl: githubIssueUrl.trim(),
+      claim: undefined,
+    });
   };
 
   if (!node) {
@@ -478,6 +527,168 @@ const NodeEditorSidebar = ({
             <span>Create Issue on GitHub</span>
             <ArrowUpRightIcon className="w-3 h-3 text-[#7E8799]" />
           </button>
+        </div>
+
+        {/* Agent & Verification (collapsible; auto-expands when data exists) */}
+        <div className="pt-2 border-t border-white/[0.06] space-y-2">
+          <button
+            type="button"
+            onClick={() => setShowAgentDetails((prev) => !prev)}
+            className="w-full flex items-center justify-between text-left"
+          >
+            <span className="inline-flex items-center gap-1.5 text-[11px] font-medium uppercase tracking-wider text-[#7E8799] hover:text-[#D5DAE5] transition-colors">
+              <span>Agent &amp; Verification</span>
+              {node.verification?.status === 'passed' && (
+                <span className="font-mono text-[9px] px-1.5 py-[1px] rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/25">
+                  PASSED
+                </span>
+              )}
+              {node.verification?.status === 'failed' && (
+                <span className="font-mono text-[9px] px-1.5 py-[1px] rounded bg-rose-500/15 text-rose-300 border border-rose-500/25">
+                  FAILED
+                </span>
+              )}
+            </span>
+            <ChevronDownIcon className={`w-3.5 h-3.5 text-[#7E8799] transition-transform ${showAgentDetails ? 'rotate-180' : ''}`} />
+          </button>
+
+          {showAgentDetails && (
+            <div className="space-y-3 animate-fadeIn">
+              {/* Active Claim Card */}
+              {node.claim && (
+                <div className="p-2.5 rounded-lg bg-cyan-500/8 border border-cyan-500/25 space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="inline-flex items-center gap-1.5 font-mono text-[11px] font-medium text-cyan-200 truncate">
+                      <span className="w-1.5 h-1.5 rounded-full bg-cyan-400 flex-shrink-0" />
+                      {node.claim.agentId}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={handleReleaseClaim}
+                      className="text-[10.5px] font-medium text-[#9CA3B2] hover:text-white transition-colors flex-shrink-0"
+                    >
+                      Release
+                    </button>
+                  </div>
+                  {node.claim.branch && (
+                    <div className="font-mono text-[10.5px] text-[#9CA3B2] truncate">
+                      branch: <span className="text-[#D5DAE5]">{node.claim.branch}</span>
+                    </div>
+                  )}
+                  {node.claim.prUrl && isSafeHttpUrl(node.claim.prUrl) && (
+                    <a
+                      href={node.claim.prUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 text-[11px] text-[#60A5FA] hover:text-[#93C5FD]"
+                    >
+                      <ArrowUpRightIcon className="w-3 h-3" />
+                      <span className="truncate">{node.claim.prUrl.replace('https://github.com/', '')}</span>
+                    </a>
+                  )}
+                </div>
+              )}
+
+              {/* Acceptance Criteria */}
+              <div className="space-y-1.5">
+                <div className="text-[10.5px] font-medium text-[#7E8799]">
+                  Acceptance Criteria ({(node.acceptanceCriteria || []).filter((c) => c.done).length}/{(node.acceptanceCriteria || []).length})
+                </div>
+                {(node.acceptanceCriteria || []).length > 0 && (
+                  <div className="space-y-1">
+                    {(node.acceptanceCriteria || []).map((criterion) => (
+                      <div
+                        key={criterion.id}
+                        className="flex items-start gap-2 px-2 py-1.5 rounded-md bg-[#161820] border border-white/[0.06] group"
+                      >
+                        <input
+                          type="checkbox"
+                          checked={criterion.done}
+                          onChange={() => handleToggleCriterion(criterion.id)}
+                          className="mt-0.5 accent-emerald-500 cursor-pointer"
+                        />
+                        <span className={`flex-1 text-[11.5px] leading-snug ${criterion.done ? 'text-[#6E778B] line-through' : 'text-[#D5DAE5]'}`}>
+                          {criterion.text}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => handleRemoveCriterion(criterion.id)}
+                          className="text-[#646C7E] hover:text-rose-400 opacity-0 group-hover:opacity-100 transition-opacity"
+                          aria-label={`Remove criterion ${criterion.text}`}
+                        >
+                          <XMarkIcon className="w-3 h-3" />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+                <div className="flex items-center gap-1.5">
+                  <input
+                    type="text"
+                    value={newCriterionInput}
+                    onChange={(e) => setNewCriterionInput(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        handleAddCriterion();
+                      }
+                    }}
+                    placeholder="Add criterion..."
+                    className={`${inputClass} py-1 text-[12px]`}
+                  />
+                  <button
+                    type="button"
+                    onClick={handleAddCriterion}
+                    className="px-2 py-1 rounded-lg bg-white/[0.06] hover:bg-white/[0.11] border border-white/[0.09] text-[11.5px] font-medium text-[#D5DAE5] flex-shrink-0"
+                  >
+                    Add
+                  </button>
+                </div>
+              </div>
+
+              {/* Verification Record */}
+              {node.verification && (
+                <div className={`p-2.5 rounded-lg border space-y-1.5 ${
+                  node.verification.status === 'passed'
+                    ? 'bg-emerald-500/8 border-emerald-500/25'
+                    : node.verification.status === 'failed'
+                    ? 'bg-rose-500/8 border-rose-500/25'
+                    : 'bg-[#161820] border-white/[0.07]'
+                }`}>
+                  <div className="flex items-center justify-between gap-2 text-[10.5px]">
+                    <span className={`font-mono font-semibold uppercase ${
+                      node.verification.status === 'passed' ? 'text-emerald-300' : node.verification.status === 'failed' ? 'text-rose-300' : 'text-[#9CA3B2]'
+                    }`}>
+                      {node.verification.status}
+                    </span>
+                    {node.verification.verifiedBy && (
+                      <span className="font-mono text-[#7E8799]">{node.verification.verifiedBy}</span>
+                    )}
+                  </div>
+                  {node.verification.summary && (
+                    <p className="text-[11.5px] text-[#D5DAE5] leading-snug">{node.verification.summary}</p>
+                  )}
+                  {node.verification.command && (
+                    <code className="block font-mono text-[10.5px] px-2 py-1 rounded bg-[#0B0C0F] text-[#93C5FD] truncate">
+                      {node.verification.command}
+                    </code>
+                  )}
+                  {node.verification.filesTouched && node.verification.filesTouched.length > 0 && (
+                    <div className="flex flex-wrap gap-1 pt-0.5">
+                      {node.verification.filesTouched.map((file) => (
+                        <span
+                          key={file}
+                          className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-white/[0.05] border border-white/[0.07] text-[#B4BCCB]"
+                        >
+                          {file}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
         </div>
       </div>
 

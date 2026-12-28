@@ -98,4 +98,62 @@ describe('local workspace sync routes', () => {
       .send({ name: 'Unsafe', githubRepoUrl: 'javascript:alert(1)' });
     expect(res.status).toBe(400);
   });
+
+  it('lists and reviews pending agent plan proposals with approve and reject semantics', async () => {
+    const app = createApp();
+    const created = await request(app)
+      .post('/api/v1/workspace/projects')
+      .send({ name: 'Proposal Gate Test' });
+    const projectId = created.body.project.id;
+
+    // Seed two proposals directly into the shared JSON store (simulating cognicraft-mcp)
+    const raw = JSON.parse(fs.readFileSync(storePath, 'utf8'));
+    raw.projects[0].proposals = [
+      {
+        id: 'prop-approve',
+        projectId,
+        title: 'Add API + UI',
+        proposedBy: 'architect-agent',
+        createdAt: Date.now(),
+        status: 'pending',
+        autoLayout: true,
+        operations: [
+          { type: 'CREATE_NODE', ref: 'a', title: 'API: POST /items', description: 'Create item' },
+          { type: 'CREATE_NODE', ref: 'b', title: 'Items UI', description: 'Render list' },
+          { type: 'CREATE_EDGE', sourceRef: 'a', targetRef: 'b' },
+        ],
+      },
+      {
+        id: 'prop-reject',
+        projectId,
+        title: 'Unwanted Scope',
+        proposedBy: 'other-agent',
+        createdAt: Date.now(),
+        status: 'pending',
+        operations: [{ type: 'CREATE_NODE', title: 'No Thanks' }],
+      },
+    ];
+    fs.writeFileSync(storePath, JSON.stringify(raw, null, 2), 'utf8');
+
+    const canvasBefore = await request(app).get(`/api/v1/workspace/projects/${projectId}/canvas`);
+    expect(canvasBefore.body.proposals).toHaveLength(2);
+    expect(canvasBefore.body.nodes).toHaveLength(0);
+
+    const rejected = await request(app)
+      .post(`/api/v1/workspace/projects/${projectId}/proposals/prop-reject/review`)
+      .send({ decision: 'reject', reviewNote: 'Skip for now' });
+    expect(rejected.status).toBe(200);
+    expect(rejected.body.proposal.status).toBe('rejected');
+    expect(rejected.body.nodes).toHaveLength(0);
+
+    const approved = await request(app)
+      .post(`/api/v1/workspace/projects/${projectId}/proposals/prop-approve/review`)
+      .send({ decision: 'approve' });
+    expect(approved.status).toBe(200);
+    expect(approved.body.proposal.status).toBe('approved');
+    expect(approved.body.nodes).toHaveLength(2);
+    expect(approved.body.edges).toHaveLength(1);
+    expect(approved.body.edges[0].sourceHandle).toBe('bottom');
+    expect(approved.body.edges[0].targetHandle).toBe('top');
+  });
 });

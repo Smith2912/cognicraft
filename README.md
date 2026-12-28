@@ -31,16 +31,19 @@ CogniCraft ships a self-contained **Model Context Protocol (MCP) server** ([`mcp
 
 ```text
 T3 Code Agents (main + subagents)
-        │  MCP stdio (19 tools + 3 resources)
+        │  MCP stdio (26 tools + 4 resources)
         ▼
 ┌────────────────────────────┐
 │      cognicraft-mcp        │  (mcp-server/dist/index.js)
+│ • lockfile atomic claims   │
+│ • verification proof       │
+│ • proposal approval queue  │
 └─────────────┬──────────────┘
               │  atomic JSON writes (~/.cognicraft/store.json or <repo>/.cognicraft/plan.json)
               ▼
 ┌────────────────────────────┐    WebSocket live sync    ┌─────────────────────────┐
 │ Backend /api/v1/workspace  │ ◄───────────────────────► │ Obsidian Studio UI      │
-│ (loopback-only, no DB)     │    (fs.watch + originId)  │ (● MCP Live indicator)  │
+│ (loopback-only, no DB)     │    (fs.watch + originId)  │ (● MCP Live + banner)   │
 └────────────────────────────┘                           └─────────────────────────┘
 ```
 
@@ -69,16 +72,17 @@ Register the server in T3 Code (via `t3_mcp_server_update` or MCP config):
 - **Git-versioned repo board:** Pass `workspacePath: "/path/to/repo"` on any tool call to target `<repo>/.cognicraft/plan.json`.
 - **Companion agent skill:** See [`skills/cognicraft/SKILL.md`](./skills/cognicraft/SKILL.md) for recommended multi-agent planning & `get_ready_tasks` conventions.
 
-### MCP Tools (19) & Resources (3)
+### MCP Tools (26) & Resources (4)
 
 | Group | Tools |
 | --- | --- |
 | **Projects** | `list_projects`, `get_project`, `create_project`, `update_project`, `delete_project` |
-| **Read & Dispatch** | `get_canvas`, `get_node`, `search_nodes`, `get_ready_tasks` |
-| **Graph Mutations** | `create_node`, `update_node`, `delete_node`, `create_subtasks`, `create_edge`, `delete_edge`, `bulk_apply` (supports `ref` aliases + `autoLayout`), `auto_layout` |
-| **Specs** | `export_markdown_spec`, `import_markdown_spec` |
+| **Read & Dispatch** | `get_canvas`, `get_node`, `search_nodes`, `get_ready_tasks` (excludes actively claimed nodes; surfaces expired claims) |
+| **Agentic Control Plane** | `claim_task` (cross-process lockfile + expiring lease), `release_task`, `verify_node` (summary, command, `filesTouched`, criteria), `complete_task` (enforces `requireVerification` + returns `newlyUnlockedTasks`), `propose_plan`, `list_proposals`, `review_proposal` |
+| **Graph Mutations** | `create_node`, `update_node`, `delete_node`, `create_subtasks`, `create_edge`, `delete_edge`, `bulk_apply` (`ref` aliases + `autoLayout`), `auto_layout` |
+| **Specs** | `export_markdown_spec` (includes claims, criteria & verification proof), `import_markdown_spec` |
 
-Resources: `cognicraft://projects`, `cognicraft://project/{projectId}/canvas`, `cognicraft://project/{projectId}/spec.md`.
+Resources: `cognicraft://projects`, `cognicraft://project/{projectId}/canvas`, `cognicraft://project/{projectId}/spec.md`, `cognicraft://project/{projectId}/proposals`.
 
 ---
 
@@ -248,7 +252,7 @@ cognicraft/
 │   ├── src/                 # Express server, routes, Sequelize models, workspace & OpenClaw hubs, migrations
 │   └── tests/               # Backend Vitest + Supertest suites
 ├── mcp-server/
-│   ├── src/                 # cognicraft-mcp stdio server (19 tools, 3 resources, atomic JSON store, layout, Markdown I/O)
+│   ├── src/                 # cognicraft-mcp stdio server (26 tools, 4 resources, lockfile claims, proposals, layout, Markdown I/O)
 │   └── tests/               # MCP InMemoryTransport integration suite
 ├── skills/cognicraft/       # Companion T3 Code agent workflow skill (SKILL.md)
 ├── docs/                    # Setup guides, architecture notes, and screenshots

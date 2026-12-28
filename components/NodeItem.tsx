@@ -56,6 +56,13 @@ const NodeItem: React.FC<NodeItemProps> = ({
   const tagsToDisplay = tags.slice(0, maxTagsToShow);
   const extraTagsCount = Math.max(0, tags.length - maxTagsToShow);
   const isValidGitHubIssueUrl = checkValidGitHubIssueUrl(node.githubIssueUrl);
+  const activeClaim =
+    node.claim && (!node.claim.expiresAt || node.claim.expiresAt > Date.now())
+      ? node.claim
+      : undefined;
+  const criteria = Array.isArray(node.acceptanceCriteria) ? node.acceptanceCriteria : [];
+  const criteriaDone = criteria.filter((c) => c.done).length;
+  const verificationStatus = node.verification?.status;
 
   return (
     <g
@@ -111,19 +118,58 @@ const NodeItem: React.FC<NodeItemProps> = ({
                   </span>
                 )}
               </div>
-              {isValidGitHubIssueUrl && (
-                <a
-                  href={node.githubIssueUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="w-5 h-5 rounded-md flex items-center justify-center text-[#7E8799] hover:text-[#F3F4F6] hover:bg-white/[0.08] transition-colors flex-shrink-0"
-                  onClick={(e) => e.stopPropagation()}
-                  title="View linked GitHub Issue"
-                  aria-label="View GitHub Issue"
-                >
-                  <LinkIcon className="w-3 h-3" />
-                </a>
-              )}
+              <div className="flex items-center gap-1 flex-shrink-0">
+                {activeClaim && (
+                  <span
+                    className="inline-flex items-center gap-1 font-mono text-[9px] font-medium px-1.5 py-[1px] rounded bg-cyan-500/12 border border-cyan-500/30 text-cyan-300 max-w-[76px]"
+                    title={`Claimed by ${activeClaim.agentId}${activeClaim.branch ? ` (${activeClaim.branch})` : ''}`}
+                  >
+                    <span className="w-1.5 h-1.5 rounded-full bg-cyan-400 flex-shrink-0" />
+                    <span className="truncate">{activeClaim.agentId}</span>
+                  </span>
+                )}
+                {criteria.length > 0 && (
+                  <span
+                    className={`font-mono text-[9px] font-medium px-1.5 py-[1px] rounded border flex-shrink-0 ${
+                      criteriaDone === criteria.length
+                        ? 'bg-emerald-500/12 border-emerald-500/30 text-emerald-300'
+                        : 'bg-white/[0.04] border-white/[0.08] text-[#9CA3B2]'
+                    }`}
+                    title={`${criteriaDone} of ${criteria.length} acceptance criteria done`}
+                  >
+                    {criteriaDone}/{criteria.length}
+                  </span>
+                )}
+                {verificationStatus === 'passed' && (
+                  <span
+                    className="font-mono text-[9.5px] font-bold px-1 py-[1px] rounded bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 flex-shrink-0"
+                    title={node.verification?.summary || 'Verification passed'}
+                  >
+                    ✓
+                  </span>
+                )}
+                {verificationStatus === 'failed' && (
+                  <span
+                    className="font-mono text-[9.5px] font-bold px-1.5 py-[1px] rounded bg-rose-500/15 border border-rose-500/30 text-rose-300 flex-shrink-0"
+                    title={node.verification?.summary || 'Verification failed'}
+                  >
+                    !
+                  </span>
+                )}
+                {isValidGitHubIssueUrl && (
+                  <a
+                    href={node.githubIssueUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="w-5 h-5 rounded-md flex items-center justify-center text-[#7E8799] hover:text-[#F3F4F6] hover:bg-white/[0.08] transition-colors flex-shrink-0"
+                    onClick={(e) => e.stopPropagation()}
+                    title="View linked GitHub Issue"
+                    aria-label="View GitHub Issue"
+                  >
+                    <LinkIcon className="w-3 h-3" />
+                  </a>
+                )}
+              </div>
             </div>
 
             <div

@@ -22,6 +22,33 @@ const teamMemberSchema = z.object({
   role: z.enum(['editor', 'viewer']).default('editor'),
 });
 
+const acceptanceCriterionInputSchema = z.union([
+  z.string().min(1),
+  z.object({
+    id: z.string().optional(),
+    text: z.string().min(1),
+    done: z.boolean().optional(),
+  }),
+]);
+
+const claimInputSchema = z.object({
+  agentId: z.string().min(1),
+  claimedAt: z.number().optional(),
+  expiresAt: z.number().optional(),
+  threadId: z.string().optional(),
+  branch: z.string().optional(),
+  prUrl: z.string().optional(),
+});
+
+const verificationInputSchema = z.object({
+  status: z.enum(['unverified', 'passed', 'failed']),
+  summary: z.string().optional(),
+  command: z.string().optional(),
+  verifiedBy: z.string().optional(),
+  verifiedAt: z.number().optional(),
+  filesTouched: z.array(z.string()).optional(),
+});
+
 const subtaskInputSchema = z.object({
   title: z.string().min(1),
   description: z.string().optional(),
@@ -29,6 +56,7 @@ const subtaskInputSchema = z.object({
   tags: z.array(z.string()).optional(),
   iconId: z.string().optional(),
   githubIssueUrl: z.string().optional(),
+  acceptanceCriteria: z.array(acceptanceCriterionInputSchema).optional(),
   ref: z.string().optional().describe('Optional alias usable by later operations in the same bulk_apply call.'),
 });
 
@@ -47,6 +75,9 @@ const bulkOperationSchema = z.discriminatedUnion('type', [
     tags: z.array(z.string()).optional(),
     iconId: z.string().optional(),
     githubIssueUrl: z.string().optional(),
+    claim: claimInputSchema.optional(),
+    acceptanceCriteria: z.array(acceptanceCriterionInputSchema).optional(),
+    verification: verificationInputSchema.optional(),
   }),
   z.object({
     type: z.literal('UPDATE_NODE'),
@@ -62,6 +93,9 @@ const bulkOperationSchema = z.discriminatedUnion('type', [
     tags: z.array(z.string()).optional(),
     iconId: z.string().optional(),
     githubIssueUrl: z.string().nullable().optional(),
+    claim: claimInputSchema.nullable().optional(),
+    acceptanceCriteria: z.array(acceptanceCriterionInputSchema).optional(),
+    verification: verificationInputSchema.nullable().optional(),
   }),
   z.object({
     type: z.literal('DELETE_NODE'),
@@ -127,7 +161,7 @@ export const createCogniCraftMcpServer = (
 
   const server = new McpServer({
     name: 'cognicraft',
-    version: '1.0.0',
+    version: '1.1.0',
   });
 
   // --- Project Tools (5) ---
@@ -135,7 +169,7 @@ export const createCogniCraftMcpServer = (
     'list_projects',
     {
       title: 'List CogniCraft Projects',
-      description: 'List all planning projects with node/edge counts and status breakdowns.',
+      description: 'List all planning projects with node/edge counts, pending proposal counts, and status breakdowns.',
       inputSchema: { workspacePath: workspacePathSchema },
     },
     async ({ workspacePath }) => {
@@ -227,7 +261,7 @@ export const createCogniCraftMcpServer = (
     'delete_project',
     {
       title: 'Delete CogniCraft Project',
-      description: 'Permanently delete a project and all of its nodes and edges.',
+      description: 'Permanently delete a project and all of its nodes, edges, and proposals.',
       inputSchema: {
         projectId: z.string().min(1),
         workspacePath: workspacePathSchema,
@@ -247,7 +281,7 @@ export const createCogniCraftMcpServer = (
     'get_canvas',
     {
       title: 'Get Project Canvas',
-      description: 'Retrieve all nodes, edges, project metadata, and status stats for a project.',
+      description: 'Retrieve all nodes, edges, proposals, project metadata, and status stats for a project.',
       inputSchema: {
         projectId: z.string().min(1),
         workspacePath: workspacePathSchema,
@@ -266,7 +300,7 @@ export const createCogniCraftMcpServer = (
     'get_node',
     {
       title: 'Get Node Details',
-      description: 'Retrieve one node along with its upstream dependencies, downstream children, and connected edges.',
+      description: 'Retrieve one node along with its upstream dependencies, downstream children, connected edges, claim, acceptance criteria, and verification proof.',
       inputSchema: {
         projectId: z.string().min(1),
         nodeId: z.string().optional(),
@@ -287,7 +321,7 @@ export const createCogniCraftMcpServer = (
     'search_nodes',
     {
       title: 'Search Nodes',
-      description: 'Filter nodes in a project by free-text query, status, tag, or spec category (STACK/SCHEMA/API/AUTH/NOTES).',
+      description: 'Filter nodes in a project by free-text query (includes title, description, tags, claim agent/branch), status, tag, or spec category.',
       inputSchema: {
         projectId: z.string().min(1),
         query: z.string().optional(),
@@ -317,7 +351,7 @@ export const createCogniCraftMcpServer = (
     'get_ready_tasks',
     {
       title: 'Get Ready Tasks',
-      description: 'Return all "To Do" nodes whose upstream dependencies are all "Done", plus In Progress and Blocked counts. Ideal for multi-agent task dispatch.',
+      description: 'Return all unclaimed "To Do" nodes whose upstream dependencies are all "Done", plus active claimed tasks, expired claims, In Progress, and Blocked lists.',
       inputSchema: {
         projectId: z.string().min(1),
         workspacePath: workspacePathSchema,
@@ -326,6 +360,198 @@ export const createCogniCraftMcpServer = (
     async ({ projectId, workspacePath }) => {
       try {
         return jsonResult(getStore(workspacePath).getReadyTasks(projectId));
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
+
+  // --- Agentic Control Plane Tools (7) ---
+  server.registerTool(
+    'claim_task',
+    {
+      title: 'Claim Task Atomically',
+      description: 'Atomically claim a node (or the next ready unclaimed task if nodeId is omitted) with a cross-process lockfile and expiring lease so parallel agents never duplicate work.',
+      inputSchema: {
+        projectId: z.string().min(1),
+        nodeId: z.string().optional().describe('Omit to auto-claim the next ready unclaimed task.'),
+        agentId: z.string().min(1),
+        leaseMinutes: z.number().min(1).optional().describe('Lease duration in minutes (default 30).'),
+        threadId: z.string().optional(),
+        branch: z.string().optional(),
+        prUrl: z.string().optional(),
+        force: z.boolean().optional().describe('Override an active claim held by another agent.'),
+        workspacePath: workspacePathSchema,
+      },
+    },
+    async ({ projectId, workspacePath, ...input }) => {
+      try {
+        return jsonResult(getStore(workspacePath).claimTask(projectId, input));
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
+
+  server.registerTool(
+    'release_task',
+    {
+      title: 'Release Task Claim',
+      description: 'Release a claimed node back to "To Do" (or "Blocked" with an optional blocker reason appended to description).',
+      inputSchema: {
+        projectId: z.string().min(1),
+        nodeId: z.string().min(1),
+        agentId: z.string().optional(),
+        nextStatus: statusSchema.optional(),
+        reason: z.string().optional(),
+        force: z.boolean().optional(),
+        workspacePath: workspacePathSchema,
+      },
+    },
+    async ({ projectId, workspacePath, nextStatus, ...rest }) => {
+      try {
+        return jsonResult(
+          getStore(workspacePath).releaseTask(projectId, {
+            ...rest,
+            nextStatus: nextStatus as NodeStatus | undefined,
+          })
+        );
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
+
+  server.registerTool(
+    'verify_node',
+    {
+      title: 'Record Node Verification',
+      description: 'Record structured verification proof (passed/failed, summary, command, filesTouched, verifiedBy), update acceptance criteria, and optionally attach a PR URL.',
+      inputSchema: {
+        projectId: z.string().min(1),
+        nodeId: z.string().min(1),
+        status: z.enum(['passed', 'failed']),
+        summary: z.string().min(1),
+        command: z.string().optional(),
+        verifiedBy: z.string().optional(),
+        filesTouched: z.array(z.string()).optional(),
+        criteriaUpdates: z
+          .array(
+            z.object({
+              id: z.string().optional(),
+              index: z.number().int().min(0).optional(),
+              done: z.boolean(),
+            })
+          )
+          .optional(),
+        markAllCriteriaDone: z.boolean().optional(),
+        prUrl: z.string().optional(),
+        workspacePath: workspacePathSchema,
+      },
+    },
+    async ({ projectId, workspacePath, ...input }) => {
+      try {
+        return jsonResult(getStore(workspacePath).verifyNode(projectId, input));
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
+
+  server.registerTool(
+    'complete_task',
+    {
+      title: 'Complete Task & Return Unlocked Wave',
+      description: 'Mark a node Done, clear its claim, optionally record verification proof/criteria completion, enforce requireVerification, and return newly unlocked downstream tasks.',
+      inputSchema: {
+        projectId: z.string().min(1),
+        nodeId: z.string().min(1),
+        agentId: z.string().optional(),
+        summary: z.string().optional(),
+        command: z.string().optional(),
+        verifiedBy: z.string().optional(),
+        filesTouched: z.array(z.string()).optional(),
+        prUrl: z.string().optional(),
+        markAllCriteriaDone: z.boolean().optional(),
+        requireVerification: z.boolean().optional(),
+        force: z.boolean().optional(),
+        workspacePath: workspacePathSchema,
+      },
+    },
+    async ({ projectId, workspacePath, ...input }) => {
+      try {
+        return jsonResult(getStore(workspacePath).completeTask(projectId, input));
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
+
+  server.registerTool(
+    'propose_plan',
+    {
+      title: 'Propose Plan for Human Approval',
+      description: 'Queue a bulk graph mutation as a pending proposal shown live in the Obsidian Studio approval banner without modifying the canvas until approved.',
+      inputSchema: {
+        projectId: z.string().min(1),
+        title: z.string().min(1),
+        summary: z.string().optional(),
+        proposedBy: z.string().min(1),
+        operations: z.array(bulkOperationSchema).min(1),
+        autoLayout: z.boolean().optional(),
+        workspacePath: workspacePathSchema,
+      },
+    },
+    async ({ projectId, operations, workspacePath, ...rest }) => {
+      try {
+        return jsonResult(
+          getStore(workspacePath).proposePlan(projectId, {
+            ...rest,
+            operations: operations as BulkOperation[],
+          })
+        );
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
+
+  server.registerTool(
+    'list_proposals',
+    {
+      title: 'List Plan Proposals',
+      description: 'List pending, approved, or rejected agent plan proposals for a project.',
+      inputSchema: {
+        projectId: z.string().min(1),
+        status: z.enum(['pending', 'approved', 'rejected']).optional(),
+        workspacePath: workspacePathSchema,
+      },
+    },
+    async ({ projectId, status, workspacePath }) => {
+      try {
+        return jsonResult(getStore(workspacePath).listProposals(projectId, { status }));
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
+
+  server.registerTool(
+    'review_proposal',
+    {
+      title: 'Review Plan Proposal',
+      description: 'Approve (atomically applies operations + auto-layout + edge handle recalculation) or reject a pending plan proposal.',
+      inputSchema: {
+        projectId: z.string().min(1),
+        proposalId: z.string().min(1),
+        decision: z.enum(['approve', 'reject']),
+        reviewNote: z.string().optional(),
+        workspacePath: workspacePathSchema,
+      },
+    },
+    async ({ projectId, workspacePath, ...input }) => {
+      try {
+        return jsonResult(getStore(workspacePath).reviewProposal(projectId, input));
       } catch (err) {
         return errorResult(err);
       }
@@ -350,6 +576,9 @@ export const createCogniCraftMcpServer = (
         tags: z.array(z.string()).optional(),
         iconId: z.string().optional(),
         githubIssueUrl: z.string().optional(),
+        claim: claimInputSchema.optional(),
+        acceptanceCriteria: z.array(acceptanceCriterionInputSchema).optional(),
+        verification: verificationInputSchema.optional(),
         workspacePath: workspacePathSchema,
       },
     },
@@ -371,7 +600,7 @@ export const createCogniCraftMcpServer = (
     'update_node',
     {
       title: 'Update Node',
-      description: 'Update any fields of an existing node (title, description, status, tags, iconId, position, size, githubIssueUrl).',
+      description: 'Update any fields of an existing node (including claim, acceptanceCriteria, and verification).',
       inputSchema: {
         projectId: z.string().min(1),
         nodeId: z.string().min(1),
@@ -385,6 +614,9 @@ export const createCogniCraftMcpServer = (
         tags: z.array(z.string()).optional(),
         iconId: z.string().optional(),
         githubIssueUrl: z.string().nullable().optional(),
+        claim: claimInputSchema.nullable().optional(),
+        acceptanceCriteria: z.array(acceptanceCriterionInputSchema).optional(),
+        verification: verificationInputSchema.nullable().optional(),
         workspacePath: workspacePathSchema,
       },
     },
@@ -541,7 +773,7 @@ export const createCogniCraftMcpServer = (
     'auto_layout',
     {
       title: 'Auto-Layout Canvas',
-      description: 'Run CogniCraft’s layered DAG auto-layout algorithm and snap all nodes to the grid.',
+      description: 'Run CogniCraft’s layered DAG auto-layout algorithm, recompute edge handles, and snap all nodes to the grid.',
       inputSchema: {
         projectId: z.string().min(1),
         workspacePath: workspacePathSchema,
@@ -561,7 +793,7 @@ export const createCogniCraftMcpServer = (
     'export_markdown_spec',
     {
       title: 'Export Markdown Spec',
-      description: 'Compile a project graph into CogniCraft’s structured 6-section GitHub-Flavored Markdown specification.',
+      description: 'Compile a project graph into CogniCraft’s structured 6-section GitHub-Flavored Markdown specification (includes claims, acceptance criteria, and verification records).',
       inputSchema: {
         projectId: z.string().min(1),
         workspacePath: workspacePathSchema,
@@ -608,7 +840,7 @@ export const createCogniCraftMcpServer = (
     }
   );
 
-  // --- MCP Resources (3) ---
+  // --- MCP Resources (4) ---
   server.registerResource(
     'projects',
     'cognicraft://projects',
@@ -633,7 +865,7 @@ export const createCogniCraftMcpServer = (
     new ResourceTemplate('cognicraft://project/{projectId}/canvas', { list: undefined }),
     {
       title: 'CogniCraft Project Canvas',
-      description: 'Full JSON canvas (nodes, edges, stats) for a specific project.',
+      description: 'Full JSON canvas (nodes, edges, proposals, stats) for a specific project.',
       mimeType: 'application/json',
     },
     async (uri, variables) => {
@@ -667,6 +899,28 @@ export const createCogniCraftMcpServer = (
             uri: uri.href,
             mimeType: 'text/markdown',
             text: result.markdown,
+          },
+        ],
+      };
+    }
+  );
+
+  server.registerResource(
+    'project-proposals',
+    new ResourceTemplate('cognicraft://project/{projectId}/proposals', { list: undefined }),
+    {
+      title: 'CogniCraft Project Plan Proposals',
+      description: 'Pending and historical agent plan proposals for a project.',
+      mimeType: 'application/json',
+    },
+    async (uri, variables) => {
+      const projectId = varToString(variables.projectId);
+      return {
+        contents: [
+          {
+            uri: uri.href,
+            mimeType: 'application/json',
+            text: JSON.stringify(getStore().listProposals(projectId), null, 2),
           },
         ],
       };

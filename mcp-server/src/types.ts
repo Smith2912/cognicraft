@@ -12,6 +12,44 @@ export enum NodeStatus {
 export type HandlePosition = 'top' | 'bottom' | 'left' | 'right';
 export type SpecCategory = 'STACK' | 'SCHEMA' | 'API' | 'AUTH' | 'NOTES';
 
+export interface TaskClaim {
+  agentId: string;
+  claimedAt: number;
+  expiresAt?: number;
+  threadId?: string;
+  branch?: string;
+  prUrl?: string;
+}
+
+export interface AcceptanceCriterion {
+  id: string;
+  text: string;
+  done: boolean;
+}
+
+export interface VerificationRecord {
+  status: 'unverified' | 'passed' | 'failed';
+  summary?: string;
+  command?: string;
+  verifiedBy?: string;
+  verifiedAt?: number;
+  filesTouched?: string[];
+}
+
+export interface PlanProposal {
+  id: string;
+  projectId: string;
+  title: string;
+  summary?: string;
+  proposedBy: string;
+  createdAt: number;
+  status: 'pending' | 'approved' | 'rejected';
+  reviewedAt?: number;
+  reviewNote?: string;
+  autoLayout?: boolean;
+  operations: Array<Record<string, any>>;
+}
+
 export interface NodeData {
   id: string;
   x: number;
@@ -24,6 +62,9 @@ export interface NodeData {
   tags?: string[];
   iconId?: string;
   githubIssueUrl?: string;
+  claim?: TaskClaim;
+  acceptanceCriteria?: AcceptanceCriterion[];
+  verification?: VerificationRecord;
 }
 
 export interface EdgeData {
@@ -50,6 +91,7 @@ export interface ProjectRecord {
   teamMembers?: TeamMember[];
   nodes: NodeData[];
   edges: EdgeData[];
+  proposals?: PlanProposal[];
 }
 
 export interface StoreDocument {
@@ -76,8 +118,12 @@ export interface ProjectSummary {
   teamMembers?: TeamMember[];
   nodeCount: number;
   edgeCount: number;
+  pendingProposalCount: number;
   statusCounts: StatusCounts;
 }
+
+export const isClaimActive = (claim?: TaskClaim, now = Date.now()): boolean =>
+  Boolean(claim && (!claim.expiresAt || claim.expiresAt > now));
 
 export const getSpecCategory = (title: string): SpecCategory | null => {
   const lower = title.toLowerCase();

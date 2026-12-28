@@ -1,5 +1,5 @@
 import React, { useState, useCallback, useEffect, useRef, useReducer, useMemo } from 'react';
-import { NodeData, EdgeData, NodeStatus, Point, ChatMessage, AiAction, User as LegacyUser, Project as LegacyProject } from './types';
+import { NodeData, EdgeData, NodeStatus, Point, ChatMessage, AiAction, PlanProposal, User as LegacyUser, Project as LegacyProject } from './types';
 import { NODE_WIDTH, NODE_HEIGHT, GRID_SIZE } from './constants';
 import { appReducer, createInitialAppState, HistoryState, StateUpdater } from './appReducer';
 import { getAiProvider } from './services/aiProvider';
@@ -29,6 +29,7 @@ import ChatPanel from './components/ChatPanel';
 import Header from './components/Header';
 import LeftControlsToolbar from './components/LeftControlsToolbar';
 import SettingsPanel from './components/SettingsPanel';
+import ProposalReviewBanner from './components/ProposalReviewBanner';
 import ContextMenu from './components/ContextMenu';
 import MainLayout from './components/layout/MainLayout';
 import Toast, { ToastMessage, ToastType } from './components/Toast';
@@ -71,6 +72,8 @@ const App: React.FC<AppProps> = ({ authState }) => {
   const [projectsInitialized, setProjectsInitialized] = useState<boolean>(false);
   const [loadedProjectId, setLoadedProjectId] = useState<string | null>(null);
   const [isWorkspaceSyncActive, setIsWorkspaceSyncActive] = useState<boolean>(false);
+  const [workspaceProposals, setWorkspaceProposals] = useState<PlanProposal[]>([]);
+  const [isReviewingProposal, setIsReviewingProposal] = useState<boolean>(false);
   const isWorkspaceSyncActiveRef = useRef<boolean>(false);
   const lastSyncedWorkspaceHashRef = useRef<Map<string, string>>(new Map());
   const workspaceSaveTimerRef = useRef<number | null>(null);
@@ -331,6 +334,7 @@ const App: React.FC<AppProps> = ({ authState }) => {
             githubIssueUrl: node.githubIssueUrl || undefined,
           }));
           const remoteEdges: EdgeData[] = remoteCanvas.edges || [];
+          setWorkspaceProposals(Array.isArray(remoteCanvas.proposals) ? remoteCanvas.proposals : []);
           const localSnapshot = projectRepository.loadProjectSnapshot(projectId);
           const initialChat: ChatMessage[] =
             localSnapshot.chatMessages && localSnapshot.chatMessages.length > 0
@@ -706,6 +710,7 @@ const App: React.FC<AppProps> = ({ authState }) => {
           githubIssueUrl: node.githubIssueUrl || undefined,
         }));
         const remoteEdges: EdgeData[] = remoteCanvas.edges || [];
+        setWorkspaceProposals(Array.isArray(remoteCanvas.proposals) ? remoteCanvas.proposals : []);
         const remoteHash = JSON.stringify({ nodes: remoteNodes, edges: remoteEdges });
         if (lastSyncedWorkspaceHashRef.current.get(activeId) === remoteHash) {
           return;
@@ -1938,6 +1943,52 @@ const App: React.FC<AppProps> = ({ authState }) => {
     if(canvasRef.current) canvasRef.current.fitView(laidOutNodes);
   }, [currentProjectId, nodes, edges, commitHistory, setNodesInternal, setEdgesInternal]);
 
+  const handleReviewWorkspaceProposal = useCallback(async (
+    proposalId: string,
+    decision: 'approve' | 'reject'
+  ) => {
+    if (!currentProjectId || !isWorkspaceSyncActive) return;
+    setIsReviewingProposal(true);
+    try {
+      const result = await workspaceSyncService.reviewProposal(currentProjectId, proposalId, decision);
+      setWorkspaceProposals(Array.isArray(result.proposals) ? result.proposals : []);
+      if (decision === 'approve') {
+        const nextNodes: NodeData[] = (result.nodes || []).map((node: NodeData) => ({
+          ...node,
+          width: node.width || NODE_WIDTH,
+          height: node.height || NODE_HEIGHT,
+          tags: Array.isArray(node.tags) ? node.tags : [],
+          iconId: node.iconId || 'github',
+          githubIssueUrl: node.githubIssueUrl || undefined,
+        }));
+        const nextEdges: EdgeData[] = result.edges || [];
+        lastSyncedWorkspaceHashRef.current.set(
+          currentProjectId,
+          JSON.stringify({ nodes: nextNodes, edges: nextEdges })
+        );
+        dispatch({
+          type: 'INIT_PROJECT_STATE',
+          payload: {
+            nodes: nextNodes,
+            edges: nextEdges,
+            selectedNodeIds: [],
+            selectedEdgeId: null,
+            history: [{ nodes: nextNodes, edges: nextEdges, selectedNodeIds: [], selectedEdgeId: null }],
+            historyIndex: 0,
+          },
+        });
+        if (canvasRef.current) canvasRef.current.fitView(nextNodes);
+        pushToast('success', 'Proposal applied', `"${result.proposal.title}" applied to canvas.`);
+      } else {
+        pushToast('info', 'Proposal rejected', `"${result.proposal.title}" dismissed.`);
+      }
+    } catch (error) {
+      pushToast('error', 'Review failed', error instanceof Error ? error.message : 'Unable to review proposal.');
+    } finally {
+      setIsReviewingProposal(false);
+    }
+  }, [currentProjectId, isWorkspaceSyncActive, pushToast]);
+
 
   const setNodesFromCanvas = useCallback((updater: React.SetStateAction<NodeData[]>) => {
     if (!currentProjectId) return;
@@ -2059,6 +2110,11 @@ const App: React.FC<AppProps> = ({ authState }) => {
             <main className="flex-1 relative bg-[#0B0C0F] min-w-0 overflow-hidden">
               {currentProjectId ? (
                 <>
+                  <ProposalReviewBanner
+                    proposals={workspaceProposals.filter((p) => p.status === 'pending')}
+                    onReview={handleReviewWorkspaceProposal}
+                    isBusy={isReviewingProposal}
+                  />
                   <NodePlannerCanvas
                     ref={canvasRef}
                     nodes={filteredNodes}
@@ -2212,6 +2268,8 @@ const App: React.FC<AppProps> = ({ authState }) => {
               pendingAiActions={pendingAiActions}
               onApplyPendingAiAction={applyPendingAiActions}
               onDismissPendingAiAction={dismissPendingAiActions}
+              workspaceProposals={workspaceProposals}
+              onReviewWorkspaceProposal={handleReviewWorkspaceProposal}
             />
           }
           contextMenu={

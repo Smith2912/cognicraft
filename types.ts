@@ -6,6 +6,44 @@ export enum NodeStatus {
   Blocked = 'Blocked',
 }
 
+export interface TaskClaim {
+  agentId: string;
+  claimedAt: number;
+  expiresAt?: number;
+  threadId?: string;
+  branch?: string;
+  prUrl?: string;
+}
+
+export interface AcceptanceCriterion {
+  id: string;
+  text: string;
+  done: boolean;
+}
+
+export interface VerificationRecord {
+  status: 'unverified' | 'passed' | 'failed';
+  summary?: string;
+  command?: string;
+  verifiedBy?: string;
+  verifiedAt?: number;
+  filesTouched?: string[];
+}
+
+export interface PlanProposal {
+  id: string;
+  projectId: string;
+  title: string;
+  summary?: string;
+  proposedBy: string;
+  createdAt: number;
+  status: 'pending' | 'approved' | 'rejected';
+  reviewedAt?: number;
+  reviewNote?: string;
+  autoLayout?: boolean;
+  operations: Array<Record<string, any>>;
+}
+
 export interface NodeData {
   id: string;
   x: number;
@@ -18,6 +56,9 @@ export interface NodeData {
   tags?: string[];
   iconId?: string;
   githubIssueUrl?: string; // Added for linking to GitHub Issues
+  claim?: TaskClaim;
+  acceptanceCriteria?: AcceptanceCriterion[];
+  verification?: VerificationRecord;
 }
 
 export interface EdgeData {

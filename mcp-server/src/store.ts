@@ -5,6 +5,7 @@ import path from 'node:path';
 import { autoLayoutNodes, recomputeEdgeHandles } from './layout.js';
 import { generatePlanMarkdown, parseMarkdownToGraph } from './markdown.js';
 import {
+  AcceptanceCriterion,
   EdgeData,
   GRID_SIZE,
   HandlePosition,
@@ -12,15 +13,28 @@ import {
   NODE_WIDTH,
   NodeData,
   NodeStatus,
+  PlanProposal,
   ProjectRecord,
   ProjectSummary,
   SpecCategory,
   StoreDocument,
+  TaskClaim,
   TeamMember,
+  VerificationRecord,
   countStatuses,
   getSpecCategory,
+  isClaimActive,
   isSafeHttpUrl,
 } from './types.js';
+
+const LOCK_MAX_RETRIES = 80;
+const LOCK_RETRY_MS = 20;
+const LOCK_STALE_MS = 10_000;
+const sleepArray = new Int32Array(new SharedArrayBuffer(4));
+
+const sleepSync = (ms: number): void => {
+  Atomics.wait(sleepArray, 0, 0, ms);
+};
 
 export const resolveStorePath = (workspacePath?: string): string => {
   if (workspacePath && workspacePath.trim().length > 0) {
@@ -51,6 +65,19 @@ const sanitizeTags = (tags?: string[]): string[] => {
   return result;
 };
 
+const sanitizeStringList = (items?: string[]): string[] => {
+  if (!Array.isArray(items)) return [];
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const raw of items) {
+    const val = typeof raw === 'string' ? raw.trim() : '';
+    if (!val || seen.has(val)) continue;
+    seen.add(val);
+    result.push(val);
+  }
+  return result;
+};
+
 const assertSafeUrlOrUndefined = (value: string | undefined | null, label: string): string | undefined => {
   if (value === undefined || value === null) return undefined;
   const trimmed = value.trim();
@@ -59,6 +86,56 @@ const assertSafeUrlOrUndefined = (value: string | undefined | null, label: strin
     throw new Error(`Invalid ${label}: must be an http:// or https:// URL`);
   }
   return trimmed;
+};
+
+export type AcceptanceCriterionInput = string | { id?: string; text: string; done?: boolean };
+
+const normalizeCriteria = (items?: AcceptanceCriterionInput[]): AcceptanceCriterion[] => {
+  if (!Array.isArray(items)) return [];
+  const result: AcceptanceCriterion[] = [];
+  for (const item of items) {
+    if (typeof item === 'string') {
+      const text = item.trim();
+      if (!text) continue;
+      result.push({ id: crypto.randomUUID(), text, done: false });
+    } else if (item && typeof item.text === 'string' && item.text.trim()) {
+      result.push({
+        id: item.id?.trim() || crypto.randomUUID(),
+        text: item.text.trim(),
+        done: Boolean(item.done),
+      });
+    }
+  }
+  return result;
+};
+
+const sanitizeClaim = (claim?: Partial<TaskClaim> | null): TaskClaim | undefined => {
+  if (!claim || !claim.agentId || !claim.agentId.trim()) return undefined;
+  const prUrl = assertSafeUrlOrUndefined(claim.prUrl, 'claim.prUrl');
+  return {
+    agentId: claim.agentId.trim(),
+    claimedAt: typeof claim.claimedAt === 'number' ? claim.claimedAt : Date.now(),
+    expiresAt: typeof claim.expiresAt === 'number' ? claim.expiresAt : undefined,
+    threadId: claim.threadId?.trim() || undefined,
+    branch: claim.branch?.trim() || undefined,
+    prUrl,
+  };
+};
+
+const sanitizeVerification = (
+  record?: Partial<VerificationRecord> | null
+): VerificationRecord | undefined => {
+  if (!record || !record.status) return undefined;
+  const status =
+    record.status === 'passed' || record.status === 'failed' ? record.status : 'unverified';
+  return {
+    status,
+    summary: record.summary?.trim() || undefined,
+    command: record.command?.trim() || undefined,
+    verifiedBy: record.verifiedBy?.trim() || undefined,
+    verifiedAt: typeof record.verifiedAt === 'number' ? record.verifiedAt : Date.now(),
+    filesTouched: sanitizeStringList(record.filesTouched),
+  };
 };
 
 const normalizeTeamMembers = (teamMembers?: TeamMember[]): TeamMember[] => {
@@ -86,6 +163,7 @@ const summarizeProject = (project: ProjectRecord): ProjectSummary => ({
   teamMembers: project.teamMembers,
   nodeCount: project.nodes.length,
   edgeCount: project.edges.length,
+  pendingProposalCount: (project.proposals || []).filter((p) => p.status === 'pending').length,
   statusCounts: countStatuses(project.nodes),
 });
 
@@ -123,6 +201,9 @@ export interface CreateNodeInput {
   tags?: string[];
   iconId?: string;
   githubIssueUrl?: string;
+  claim?: Partial<TaskClaim>;
+  acceptanceCriteria?: AcceptanceCriterionInput[];
+  verification?: Partial<VerificationRecord>;
 }
 
 export interface UpdateNodeInput {
@@ -136,6 +217,9 @@ export interface UpdateNodeInput {
   tags?: string[];
   iconId?: string;
   githubIssueUrl?: string | null;
+  claim?: Partial<TaskClaim> | null;
+  acceptanceCriteria?: AcceptanceCriterionInput[];
+  verification?: Partial<VerificationRecord> | null;
 }
 
 export interface SubtaskInput {
@@ -145,6 +229,7 @@ export interface SubtaskInput {
   tags?: string[];
   iconId?: string;
   githubIssueUrl?: string;
+  acceptanceCriteria?: AcceptanceCriterionInput[];
   ref?: string;
 }
 
@@ -177,6 +262,50 @@ export class CogniCraftStore {
     this.storePath = storePath ? path.resolve(storePath) : resolveStorePath();
   }
 
+  private withStoreLock<T>(fn: () => T): T {
+    const dir = path.dirname(this.storePath);
+    fs.mkdirSync(dir, { recursive: true });
+    const lockPath = `${this.storePath}.lock`;
+    let acquired = false;
+
+    for (let attempt = 0; attempt < LOCK_MAX_RETRIES; attempt += 1) {
+      try {
+        const fd = fs.openSync(lockPath, 'wx');
+        fs.closeSync(fd);
+        acquired = true;
+        break;
+      } catch (err: any) {
+        if (err?.code !== 'EEXIST') {
+          throw err;
+        }
+        try {
+          const stat = fs.statSync(lockPath);
+          if (Date.now() - stat.mtimeMs > LOCK_STALE_MS) {
+            fs.unlinkSync(lockPath);
+            continue;
+          }
+        } catch {
+          continue;
+        }
+        sleepSync(LOCK_RETRY_MS);
+      }
+    }
+
+    if (!acquired) {
+      throw new Error(`Timed out waiting for store lock: ${lockPath}`);
+    }
+
+    try {
+      return fn();
+    } finally {
+      try {
+        fs.unlinkSync(lockPath);
+      } catch {
+        // ignore if already removed
+      }
+    }
+  }
+
   private read(): StoreDocument {
     if (!fs.existsSync(this.storePath)) {
       return emptyStore();
@@ -196,6 +325,7 @@ export class CogniCraftStore {
         ...p,
         nodes: Array.isArray(p.nodes) ? p.nodes : [],
         edges: Array.isArray(p.edges) ? p.edges : [],
+        proposals: Array.isArray(p.proposals) ? p.proposals : [],
       })),
     };
   }
@@ -250,28 +380,31 @@ export class CogniCraftStore {
     teamMembers?: TeamMember[];
     ownerUsername?: string;
   }): ProjectSummary {
-    const name = input.name?.trim();
-    if (!name) throw new Error('Project name is required');
-    const githubRepoUrl = assertSafeUrlOrUndefined(input.githubRepoUrl, 'githubRepoUrl');
-    const teamMembers = normalizeTeamMembers(input.teamMembers);
-    const now = Date.now();
+    return this.withStoreLock(() => {
+      const name = input.name?.trim();
+      if (!name) throw new Error('Project name is required');
+      const githubRepoUrl = assertSafeUrlOrUndefined(input.githubRepoUrl, 'githubRepoUrl');
+      const teamMembers = normalizeTeamMembers(input.teamMembers);
+      const now = Date.now();
 
-    const doc = this.read();
-    const project: ProjectRecord = {
-      id: input.id?.trim() || crypto.randomUUID(),
-      name,
-      ownerUsername: input.ownerUsername?.trim() || 't3-agent',
-      createdAt: now,
-      updatedAt: now,
-      githubRepoUrl,
-      teamMembers,
-      teamMemberUsernames: teamMembers.map((m) => m.username),
-      nodes: [],
-      edges: [],
-    };
-    doc.projects.push(project);
-    this.write(doc);
-    return summarizeProject(project);
+      const doc = this.read();
+      const project: ProjectRecord = {
+        id: input.id?.trim() || crypto.randomUUID(),
+        name,
+        ownerUsername: input.ownerUsername?.trim() || 't3-agent',
+        createdAt: now,
+        updatedAt: now,
+        githubRepoUrl,
+        teamMembers,
+        teamMemberUsernames: teamMembers.map((m) => m.username),
+        nodes: [],
+        edges: [],
+        proposals: [],
+      };
+      doc.projects.push(project);
+      this.write(doc);
+      return summarizeProject(project);
+    });
   }
 
   public updateProject(
@@ -282,36 +415,42 @@ export class CogniCraftStore {
       teamMembers?: TeamMember[];
     }
   ): ProjectSummary {
-    const doc = this.read();
-    const project = this.findProjectOrThrow(doc, projectId);
-    if (updates.name !== undefined) {
-      const name = updates.name.trim();
-      if (!name) throw new Error('Project name cannot be empty');
-      project.name = name;
-    }
-    if (updates.githubRepoUrl !== undefined) {
-      project.githubRepoUrl =
-        updates.githubRepoUrl === null ? undefined : assertSafeUrlOrUndefined(updates.githubRepoUrl, 'githubRepoUrl');
-    }
-    if (updates.teamMembers !== undefined) {
-      const normalized = normalizeTeamMembers(updates.teamMembers);
-      project.teamMembers = normalized;
-      project.teamMemberUsernames = normalized.map((m) => m.username);
-    }
-    project.updatedAt = Date.now();
-    this.write(doc);
-    return summarizeProject(project);
+    return this.withStoreLock(() => {
+      const doc = this.read();
+      const project = this.findProjectOrThrow(doc, projectId);
+      if (updates.name !== undefined) {
+        const name = updates.name.trim();
+        if (!name) throw new Error('Project name cannot be empty');
+        project.name = name;
+      }
+      if (updates.githubRepoUrl !== undefined) {
+        project.githubRepoUrl =
+          updates.githubRepoUrl === null
+            ? undefined
+            : assertSafeUrlOrUndefined(updates.githubRepoUrl, 'githubRepoUrl');
+      }
+      if (updates.teamMembers !== undefined) {
+        const normalized = normalizeTeamMembers(updates.teamMembers);
+        project.teamMembers = normalized;
+        project.teamMemberUsernames = normalized.map((m) => m.username);
+      }
+      project.updatedAt = Date.now();
+      this.write(doc);
+      return summarizeProject(project);
+    });
   }
 
   public deleteProject(projectId: string): { deleted: boolean; projectId: string } {
-    const doc = this.read();
-    const idx = doc.projects.findIndex((p) => p.id === projectId);
-    if (idx === -1) {
-      throw new Error(`Project not found: ${projectId}`);
-    }
-    doc.projects.splice(idx, 1);
-    this.write(doc);
-    return { deleted: true, projectId };
+    return this.withStoreLock(() => {
+      const doc = this.read();
+      const idx = doc.projects.findIndex((p) => p.id === projectId);
+      if (idx === -1) {
+        throw new Error(`Project not found: ${projectId}`);
+      }
+      doc.projects.splice(idx, 1);
+      this.write(doc);
+      return { deleted: true, projectId };
+    });
   }
 
   public getCanvas(projectId: string): {
@@ -319,6 +458,7 @@ export class CogniCraftStore {
     project: ProjectSummary;
     nodes: NodeData[];
     edges: EdgeData[];
+    proposals: PlanProposal[];
     stats: { nodeCount: number; edgeCount: number; statusCounts: ReturnType<typeof countStatuses> };
   } {
     const doc = this.read();
@@ -328,6 +468,7 @@ export class CogniCraftStore {
       project: summarizeProject(project),
       nodes: project.nodes,
       edges: project.edges,
+      proposals: project.proposals || [],
       stats: {
         nodeCount: project.nodes.length,
         edgeCount: project.edges.length,
@@ -388,7 +529,15 @@ export class CogniCraftStore {
         if (filters.specCategory && getSpecCategory(node.title) !== filters.specCategory) return false;
         if (tagFilter && !(node.tags || []).some((t) => t.toLowerCase() === tagFilter)) return false;
         if (q) {
-          const hay = [node.title, node.description, ...(node.tags || [])].join(' ').toLowerCase();
+          const hay = [
+            node.title,
+            node.description,
+            ...(node.tags || []),
+            node.claim?.agentId || '',
+            node.claim?.branch || '',
+          ]
+            .join(' ')
+            .toLowerCase();
           if (!hay.includes(q)) return false;
         }
         return true;
@@ -398,33 +547,49 @@ export class CogniCraftStore {
     return { total: matched.length, nodes: matched };
   }
 
-  public getReadyTasks(projectId: string): {
-    ready: NodeData[];
-    inProgress: NodeData[];
-    blocked: NodeData[];
-    doneCount: number;
-    totalCount: number;
-  } {
-    const doc = this.read();
-    const project = this.findProjectOrThrow(doc, projectId);
+  private computeReadyTasks(project: ProjectRecord, now = Date.now()) {
     const nodeById = new Map(project.nodes.map((n) => [n.id, n]));
+    const ready: NodeData[] = [];
+    const claimed: NodeData[] = [];
+    const expiredClaims: NodeData[] = [];
 
-    const ready = project.nodes.filter((node) => {
-      if (node.status !== NodeStatus.ToDo) return false;
-      const incoming = project.edges.filter((e) => e.targetId === node.id);
-      return incoming.every((edge) => {
-        const upstream = nodeById.get(edge.sourceId);
-        return !upstream || upstream.status === NodeStatus.Done;
-      });
-    });
+    for (const node of project.nodes) {
+      const hasClaim = Boolean(node.claim);
+      const activeClaim = isClaimActive(node.claim, now);
+
+      if (hasClaim && activeClaim) {
+        claimed.push(node);
+        continue;
+      }
+      if (hasClaim && !activeClaim && node.status !== NodeStatus.Done) {
+        expiredClaims.push(node);
+      }
+
+      if (node.status === NodeStatus.ToDo) {
+        const incoming = project.edges.filter((e) => e.targetId === node.id);
+        const depsDone = incoming.every((edge) => {
+          const upstream = nodeById.get(edge.sourceId);
+          return !upstream || upstream.status === NodeStatus.Done;
+        });
+        if (depsDone) ready.push(node);
+      }
+    }
 
     return {
       ready,
+      claimed,
+      expiredClaims,
       inProgress: project.nodes.filter((n) => n.status === NodeStatus.InProgress),
       blocked: project.nodes.filter((n) => n.status === NodeStatus.Blocked),
       doneCount: project.nodes.filter((n) => n.status === NodeStatus.Done).length,
       totalCount: project.nodes.length,
     };
+  }
+
+  public getReadyTasks(projectId: string) {
+    const doc = this.read();
+    const project = this.findProjectOrThrow(doc, projectId);
+    return this.computeReadyTasks(project);
   }
 
   private applyCreateNode(project: ProjectRecord, input: CreateNodeInput): NodeData {
@@ -447,6 +612,12 @@ export class CogniCraftStore {
       tags: sanitizeTags(input.tags),
       iconId: input.iconId?.trim() || 'github',
       githubIssueUrl,
+      claim: sanitizeClaim(input.claim),
+      acceptanceCriteria:
+        input.acceptanceCriteria && input.acceptanceCriteria.length > 0
+          ? normalizeCriteria(input.acceptanceCriteria)
+          : undefined,
+      verification: sanitizeVerification(input.verification),
     };
     project.nodes.push(node);
     return node;
@@ -473,6 +644,16 @@ export class CogniCraftStore {
         updates.githubIssueUrl === null
           ? undefined
           : assertSafeUrlOrUndefined(updates.githubIssueUrl, 'githubIssueUrl');
+    }
+    if (updates.claim !== undefined) {
+      node.claim = updates.claim === null ? undefined : sanitizeClaim(updates.claim);
+    }
+    if (updates.acceptanceCriteria !== undefined) {
+      node.acceptanceCriteria = normalizeCriteria(updates.acceptanceCriteria);
+    }
+    if (updates.verification !== undefined) {
+      node.verification =
+        updates.verification === null ? undefined : sanitizeVerification(updates.verification);
     }
     return node;
   }
@@ -583,6 +764,7 @@ export class CogniCraftStore {
         tags: sub.tags,
         iconId: sub.iconId || 'feature',
         githubIssueUrl: sub.githubIssueUrl,
+        acceptanceCriteria: sub.acceptanceCriteria,
       });
       if (sub.ref && refMap) {
         refMap.set(sub.ref, node.id);
@@ -601,85 +783,11 @@ export class CogniCraftStore {
     return { parentNodeId: parent.id, nodes: createdNodes, edges: createdEdges };
   }
 
-  public createNode(projectId: string, input: CreateNodeInput): NodeData {
-    const doc = this.read();
-    const project = this.findProjectOrThrow(doc, projectId);
-    const node = this.applyCreateNode(project, input);
-    project.updatedAt = Date.now();
-    this.write(doc);
-    return node;
-  }
-
-  public updateNode(projectId: string, nodeId: string, updates: UpdateNodeInput): NodeData {
-    const doc = this.read();
-    const project = this.findProjectOrThrow(doc, projectId);
-    const node = this.applyUpdateNode(project, nodeId, updates);
-    project.updatedAt = Date.now();
-    this.write(doc);
-    return node;
-  }
-
-  public deleteNode(projectId: string, nodeId: string): { deletedNodeId: string; removedEdges: number } {
-    const doc = this.read();
-    const project = this.findProjectOrThrow(doc, projectId);
-    const result = this.applyDeleteNode(project, nodeId);
-    project.updatedAt = Date.now();
-    this.write(doc);
-    return result;
-  }
-
-  public createSubtasks(
-    projectId: string,
-    input: { parentNodeId?: string; parentNodeTitle?: string; subtasks: SubtaskInput[] }
-  ): { parentNodeId: string; nodes: NodeData[]; edges: EdgeData[] } {
-    const doc = this.read();
-    const project = this.findProjectOrThrow(doc, projectId);
-    const result = this.applyCreateSubtasks(project, input);
-    project.updatedAt = Date.now();
-    this.write(doc);
-    return result;
-  }
-
-  public createEdge(
-    projectId: string,
-    input: {
-      sourceNodeId: string;
-      targetNodeId: string;
-      sourceHandle?: HandlePosition;
-      targetHandle?: HandlePosition;
-    }
-  ): EdgeData {
-    const doc = this.read();
-    const project = this.findProjectOrThrow(doc, projectId);
-    const edge = this.applyCreateEdge(project, input);
-    project.updatedAt = Date.now();
-    this.write(doc);
-    return edge;
-  }
-
-  public deleteEdge(
-    projectId: string,
-    query: { edgeId?: string; sourceNodeId?: string; targetNodeId?: string }
-  ): { deletedCount: number } {
-    const doc = this.read();
-    const project = this.findProjectOrThrow(doc, projectId);
-    const result = this.applyDeleteEdge(project, query);
-    project.updatedAt = Date.now();
-    this.write(doc);
-    return result;
-  }
-
-  public bulkApply(
-    projectId: string,
-    input: { operations: BulkOperation[]; autoLayout?: boolean }
-  ): {
-    appliedCount: number;
-    refMap: Record<string, string>;
-    nodeCount: number;
-    edgeCount: number;
-  } {
-    const doc = this.read();
-    const project = this.findProjectOrThrow(doc, projectId);
+  private applyBulkOperations(
+    project: ProjectRecord,
+    operations: BulkOperation[],
+    shouldAutoLayout?: boolean
+  ): { appliedCount: number; refMap: Record<string, string>; nodeCount: number; edgeCount: number } {
     const refMap = new Map<string, string>();
     const resolveRef = (id?: string, ref?: string): string | undefined => {
       if (id) return id;
@@ -691,7 +799,7 @@ export class CogniCraftStore {
       return undefined;
     };
 
-    for (const op of input.operations) {
+    for (const op of operations) {
       if (op.type === 'CREATE_NODE') {
         const node = this.applyCreateNode(project, op);
         if (op.ref) refMap.set(op.ref, node.id);
@@ -731,29 +839,503 @@ export class CogniCraftStore {
       }
     }
 
-    if (input.autoLayout) {
+    if (shouldAutoLayout) {
       project.nodes = autoLayoutNodes(project.nodes, project.edges);
       project.edges = recomputeEdgeHandles(project.nodes, project.edges);
     }
 
-    project.updatedAt = Date.now();
-    this.write(doc);
     return {
-      appliedCount: input.operations.length,
+      appliedCount: operations.length,
       refMap: Object.fromEntries(refMap.entries()),
       nodeCount: project.nodes.length,
       edgeCount: project.edges.length,
     };
   }
 
+  public createNode(projectId: string, input: CreateNodeInput): NodeData {
+    return this.withStoreLock(() => {
+      const doc = this.read();
+      const project = this.findProjectOrThrow(doc, projectId);
+      const node = this.applyCreateNode(project, input);
+      project.updatedAt = Date.now();
+      this.write(doc);
+      return node;
+    });
+  }
+
+  public updateNode(projectId: string, nodeId: string, updates: UpdateNodeInput): NodeData {
+    return this.withStoreLock(() => {
+      const doc = this.read();
+      const project = this.findProjectOrThrow(doc, projectId);
+      const node = this.applyUpdateNode(project, nodeId, updates);
+      project.updatedAt = Date.now();
+      this.write(doc);
+      return node;
+    });
+  }
+
+  public deleteNode(projectId: string, nodeId: string): { deletedNodeId: string; removedEdges: number } {
+    return this.withStoreLock(() => {
+      const doc = this.read();
+      const project = this.findProjectOrThrow(doc, projectId);
+      const result = this.applyDeleteNode(project, nodeId);
+      project.updatedAt = Date.now();
+      this.write(doc);
+      return result;
+    });
+  }
+
+  public createSubtasks(
+    projectId: string,
+    input: { parentNodeId?: string; parentNodeTitle?: string; subtasks: SubtaskInput[] }
+  ): { parentNodeId: string; nodes: NodeData[]; edges: EdgeData[] } {
+    return this.withStoreLock(() => {
+      const doc = this.read();
+      const project = this.findProjectOrThrow(doc, projectId);
+      const result = this.applyCreateSubtasks(project, input);
+      project.updatedAt = Date.now();
+      this.write(doc);
+      return result;
+    });
+  }
+
+  public createEdge(
+    projectId: string,
+    input: {
+      sourceNodeId: string;
+      targetNodeId: string;
+      sourceHandle?: HandlePosition;
+      targetHandle?: HandlePosition;
+    }
+  ): EdgeData {
+    return this.withStoreLock(() => {
+      const doc = this.read();
+      const project = this.findProjectOrThrow(doc, projectId);
+      const edge = this.applyCreateEdge(project, input);
+      project.updatedAt = Date.now();
+      this.write(doc);
+      return edge;
+    });
+  }
+
+  public deleteEdge(
+    projectId: string,
+    query: { edgeId?: string; sourceNodeId?: string; targetNodeId?: string }
+  ): { deletedCount: number } {
+    return this.withStoreLock(() => {
+      const doc = this.read();
+      const project = this.findProjectOrThrow(doc, projectId);
+      const result = this.applyDeleteEdge(project, query);
+      project.updatedAt = Date.now();
+      this.write(doc);
+      return result;
+    });
+  }
+
+  public bulkApply(
+    projectId: string,
+    input: { operations: BulkOperation[]; autoLayout?: boolean }
+  ): { appliedCount: number; refMap: Record<string, string>; nodeCount: number; edgeCount: number } {
+    return this.withStoreLock(() => {
+      const doc = this.read();
+      const project = this.findProjectOrThrow(doc, projectId);
+      const result = this.applyBulkOperations(project, input.operations, input.autoLayout);
+      project.updatedAt = Date.now();
+      this.write(doc);
+      return result;
+    });
+  }
+
   public autoLayout(projectId: string): { nodeCount: number; nodes: NodeData[] } {
+    return this.withStoreLock(() => {
+      const doc = this.read();
+      const project = this.findProjectOrThrow(doc, projectId);
+      project.nodes = autoLayoutNodes(project.nodes, project.edges);
+      project.edges = recomputeEdgeHandles(project.nodes, project.edges);
+      project.updatedAt = Date.now();
+      this.write(doc);
+      return { nodeCount: project.nodes.length, nodes: project.nodes };
+    });
+  }
+
+  // --- Agentic Control Plane: Claims, Verification, Completion & Proposals ---
+
+  public claimTask(
+    projectId: string,
+    input: {
+      nodeId?: string;
+      agentId: string;
+      leaseMinutes?: number;
+      threadId?: string;
+      branch?: string;
+      prUrl?: string;
+      force?: boolean;
+    }
+  ):
+    | { claimed: true; node: NodeData; upstreamNodes: NodeData[]; downstreamNodes: NodeData[] }
+    | { claimed: false; reason: 'no_ready_tasks' | 'already_done' | 'already_claimed'; existingClaim?: TaskClaim; nodeId?: string } {
+    const agentId = input.agentId?.trim();
+    if (!agentId) throw new Error('agentId is required');
+    const prUrl = assertSafeUrlOrUndefined(input.prUrl, 'prUrl');
+    const leaseMinutes = input.leaseMinutes !== undefined ? Math.max(1, input.leaseMinutes) : 30;
+
+    return this.withStoreLock(() => {
+      const doc = this.read();
+      const project = this.findProjectOrThrow(doc, projectId);
+      const now = Date.now();
+
+      let target: NodeData | undefined;
+      if (input.nodeId) {
+        target = project.nodes.find((n) => n.id === input.nodeId);
+        if (!target) throw new Error(`Node not found: ${input.nodeId}`);
+      } else {
+        target = this.computeReadyTasks(project, now).ready[0];
+        if (!target) {
+          return { claimed: false, reason: 'no_ready_tasks' };
+        }
+      }
+
+      if (target.status === NodeStatus.Done) {
+        return { claimed: false, reason: 'already_done', nodeId: target.id };
+      }
+
+      if (
+        isClaimActive(target.claim, now) &&
+        target.claim!.agentId !== agentId &&
+        !input.force
+      ) {
+        return {
+          claimed: false,
+          reason: 'already_claimed',
+          nodeId: target.id,
+          existingClaim: target.claim,
+        };
+      }
+
+      target.status = NodeStatus.InProgress;
+      target.claim = {
+        agentId,
+        claimedAt: now,
+        expiresAt: now + leaseMinutes * 60_000,
+        threadId: input.threadId?.trim() || undefined,
+        branch: input.branch?.trim() || undefined,
+        prUrl,
+      };
+      project.updatedAt = now;
+      this.write(doc);
+
+      const upstreamIds = new Set(project.edges.filter((e) => e.targetId === target!.id).map((e) => e.sourceId));
+      const downstreamIds = new Set(project.edges.filter((e) => e.sourceId === target!.id).map((e) => e.targetId));
+
+      return {
+        claimed: true,
+        node: target,
+        upstreamNodes: project.nodes.filter((n) => upstreamIds.has(n.id)),
+        downstreamNodes: project.nodes.filter((n) => downstreamIds.has(n.id)),
+      };
+    });
+  }
+
+  public releaseTask(
+    projectId: string,
+    input: {
+      nodeId: string;
+      agentId?: string;
+      nextStatus?: NodeStatus;
+      reason?: string;
+      force?: boolean;
+    }
+  ): { released: boolean; node: NodeData } {
+    return this.withStoreLock(() => {
+      const doc = this.read();
+      const project = this.findProjectOrThrow(doc, projectId);
+      const node = project.nodes.find((n) => n.id === input.nodeId);
+      if (!node) throw new Error(`Node not found: ${input.nodeId}`);
+
+      const now = Date.now();
+      if (
+        input.agentId &&
+        isClaimActive(node.claim, now) &&
+        node.claim!.agentId !== input.agentId &&
+        !input.force
+      ) {
+        throw new Error(
+          `Node is actively claimed by "${node.claim!.agentId}". Pass force=true to override.`
+        );
+      }
+
+      node.claim = undefined;
+      const nextStatus = input.nextStatus ?? NodeStatus.ToDo;
+      node.status = nextStatus;
+      if (nextStatus === NodeStatus.Blocked && input.reason?.trim()) {
+        const blockerLine = `Blocker: ${input.reason.trim()}`;
+        node.description = node.description
+          ? `${node.description}\n${blockerLine}`
+          : blockerLine;
+      }
+
+      project.updatedAt = now;
+      this.write(doc);
+      return { released: true, node };
+    });
+  }
+
+  public verifyNode(
+    projectId: string,
+    input: {
+      nodeId: string;
+      status: 'passed' | 'failed';
+      summary: string;
+      command?: string;
+      verifiedBy?: string;
+      filesTouched?: string[];
+      criteriaUpdates?: Array<{ id?: string; index?: number; done: boolean }>;
+      markAllCriteriaDone?: boolean;
+      prUrl?: string;
+    }
+  ): NodeData {
+    const safePrUrl = assertSafeUrlOrUndefined(input.prUrl, 'prUrl');
+    return this.withStoreLock(() => {
+      const doc = this.read();
+      const project = this.findProjectOrThrow(doc, projectId);
+      const node = project.nodes.find((n) => n.id === input.nodeId);
+      if (!node) throw new Error(`Node not found: ${input.nodeId}`);
+
+      const now = Date.now();
+      node.verification = {
+        status: input.status,
+        summary: input.summary.trim(),
+        command: input.command?.trim() || undefined,
+        verifiedBy: input.verifiedBy?.trim() || undefined,
+        verifiedAt: now,
+        filesTouched: sanitizeStringList(input.filesTouched),
+      };
+
+      if (Array.isArray(node.acceptanceCriteria)) {
+        if (input.markAllCriteriaDone) {
+          node.acceptanceCriteria = node.acceptanceCriteria.map((c) => ({ ...c, done: true }));
+        } else if (Array.isArray(input.criteriaUpdates)) {
+          node.acceptanceCriteria = node.acceptanceCriteria.map((criterion, idx) => {
+            const match = input.criteriaUpdates!.find(
+              (u) => (u.id && u.id === criterion.id) || (u.index !== undefined && u.index === idx)
+            );
+            return match ? { ...criterion, done: Boolean(match.done) } : criterion;
+          });
+        }
+      }
+
+      if (safePrUrl) {
+        if (node.claim) {
+          node.claim.prUrl = safePrUrl;
+        } else if (!node.githubIssueUrl) {
+          node.githubIssueUrl = safePrUrl;
+        }
+      }
+
+      project.updatedAt = now;
+      this.write(doc);
+      return node;
+    });
+  }
+
+  public completeTask(
+    projectId: string,
+    input: {
+      nodeId: string;
+      agentId?: string;
+      summary?: string;
+      command?: string;
+      verifiedBy?: string;
+      filesTouched?: string[];
+      prUrl?: string;
+      markAllCriteriaDone?: boolean;
+      requireVerification?: boolean;
+      force?: boolean;
+    }
+  ): { completedNode: NodeData; newlyUnlockedTasks: NodeData[] } {
+    const safePrUrl = assertSafeUrlOrUndefined(input.prUrl, 'prUrl');
+    return this.withStoreLock(() => {
+      const doc = this.read();
+      const project = this.findProjectOrThrow(doc, projectId);
+      const node = project.nodes.find((n) => n.id === input.nodeId);
+      if (!node) throw new Error(`Node not found: ${input.nodeId}`);
+
+      const now = Date.now();
+      if (
+        input.agentId &&
+        isClaimActive(node.claim, now) &&
+        node.claim!.agentId !== input.agentId &&
+        !input.force
+      ) {
+        throw new Error(
+          `Node is actively claimed by "${node.claim!.agentId}". Pass force=true to override.`
+        );
+      }
+
+      if (input.summary || input.command || input.filesTouched) {
+        node.verification = {
+          status: 'passed',
+          summary: input.summary?.trim() || node.verification?.summary,
+          command: input.command?.trim() || node.verification?.command,
+          verifiedBy: input.verifiedBy?.trim() || input.agentId || node.verification?.verifiedBy,
+          verifiedAt: now,
+          filesTouched: sanitizeStringList(input.filesTouched ?? node.verification?.filesTouched),
+        };
+      }
+
+      if (input.markAllCriteriaDone && Array.isArray(node.acceptanceCriteria)) {
+        node.acceptanceCriteria = node.acceptanceCriteria.map((c) => ({ ...c, done: true }));
+      }
+
+      if (input.requireVerification) {
+        if (node.verification?.status !== 'passed') {
+          throw new Error('Cannot complete task: verification status is not "passed".');
+        }
+        const remaining = (node.acceptanceCriteria || []).filter((c) => !c.done);
+        if (remaining.length > 0) {
+          throw new Error(
+            `Cannot complete task: ${remaining.length} acceptance criterion item(s) still unchecked.`
+          );
+        }
+      }
+
+      if (safePrUrl && !node.githubIssueUrl) {
+        node.githubIssueUrl = safePrUrl;
+      }
+
+      node.claim = undefined;
+      node.status = NodeStatus.Done;
+
+      const downstreamIds = new Set(
+        project.edges.filter((e) => e.sourceId === node.id).map((e) => e.targetId)
+      );
+      const newlyUnlockedTasks = this.computeReadyTasks(project, now).ready.filter((candidate) =>
+        downstreamIds.has(candidate.id)
+      );
+
+      project.updatedAt = now;
+      this.write(doc);
+      return { completedNode: node, newlyUnlockedTasks };
+    });
+  }
+
+  public proposePlan(
+    projectId: string,
+    input: {
+      title: string;
+      summary?: string;
+      proposedBy: string;
+      operations: BulkOperation[];
+      autoLayout?: boolean;
+    }
+  ): {
+    proposal: PlanProposal;
+    operationSummary: {
+      total: number;
+      creates: number;
+      updates: number;
+      deletes: number;
+      edges: number;
+      subtasks: number;
+    };
+  } {
+    const title = input.title?.trim();
+    if (!title) throw new Error('Proposal title is required');
+    const proposedBy = input.proposedBy?.trim() || 't3-agent';
+    if (!Array.isArray(input.operations) || input.operations.length === 0) {
+      throw new Error('At least one operation is required');
+    }
+
+    return this.withStoreLock(() => {
+      const doc = this.read();
+      const project = this.findProjectOrThrow(doc, projectId);
+      const proposal: PlanProposal = {
+        id: crypto.randomUUID(),
+        projectId,
+        title,
+        summary: input.summary?.trim() || undefined,
+        proposedBy,
+        createdAt: Date.now(),
+        status: 'pending',
+        autoLayout: input.autoLayout ?? true,
+        operations: input.operations as Array<Record<string, any>>,
+      };
+      project.proposals = [...(project.proposals || []), proposal];
+      project.updatedAt = Date.now();
+      this.write(doc);
+
+      const summary = {
+        total: input.operations.length,
+        creates: input.operations.filter((o) => o.type === 'CREATE_NODE').length,
+        updates: input.operations.filter((o) => o.type === 'UPDATE_NODE').length,
+        deletes: input.operations.filter((o) => o.type === 'DELETE_NODE' || o.type === 'DELETE_EDGE').length,
+        edges: input.operations.filter((o) => o.type === 'CREATE_EDGE').length,
+        subtasks: input.operations.reduce(
+          (acc, o) => acc + (o.type === 'CREATE_SUBTASKS' ? o.subtasks.length : 0),
+          0
+        ),
+      };
+
+      return { proposal, operationSummary: summary };
+    });
+  }
+
+  public listProposals(
+    projectId: string,
+    filters: { status?: 'pending' | 'approved' | 'rejected' } = {}
+  ): { total: number; proposals: PlanProposal[] } {
     const doc = this.read();
     const project = this.findProjectOrThrow(doc, projectId);
-    project.nodes = autoLayoutNodes(project.nodes, project.edges);
-    project.edges = recomputeEdgeHandles(project.nodes, project.edges);
-    project.updatedAt = Date.now();
-    this.write(doc);
-    return { nodeCount: project.nodes.length, nodes: project.nodes };
+    const all = project.proposals || [];
+    const matched = filters.status ? all.filter((p) => p.status === filters.status) : all;
+    return { total: matched.length, proposals: matched };
+  }
+
+  public reviewProposal(
+    projectId: string,
+    input: {
+      proposalId: string;
+      decision: 'approve' | 'reject';
+      reviewNote?: string;
+    }
+  ): {
+    proposal: PlanProposal;
+    appliedCount?: number;
+    refMap?: Record<string, string>;
+    nodeCount?: number;
+    edgeCount?: number;
+  } {
+    return this.withStoreLock(() => {
+      const doc = this.read();
+      const project = this.findProjectOrThrow(doc, projectId);
+      const proposal = (project.proposals || []).find((p) => p.id === input.proposalId);
+      if (!proposal) throw new Error(`Proposal not found: ${input.proposalId}`);
+      if (proposal.status !== 'pending') {
+        throw new Error(`Proposal ${proposal.id} has already been ${proposal.status}`);
+      }
+
+      const now = Date.now();
+      if (input.decision === 'reject') {
+        proposal.status = 'rejected';
+        proposal.reviewedAt = now;
+        proposal.reviewNote = input.reviewNote?.trim() || undefined;
+        project.updatedAt = now;
+        this.write(doc);
+        return { proposal };
+      }
+
+      const result = this.applyBulkOperations(
+        project,
+        proposal.operations as BulkOperation[],
+        proposal.autoLayout ?? true
+      );
+      proposal.status = 'approved';
+      proposal.reviewedAt = now;
+      proposal.reviewNote = input.reviewNote?.trim() || undefined;
+      project.updatedAt = now;
+      this.write(doc);
+      return { proposal, ...result };
+    });
   }
 
   public exportMarkdownSpec(projectId: string): { projectId: string; projectName: string; markdown: string } {
@@ -772,46 +1354,49 @@ export class CogniCraftStore {
     projectName?: string;
     replaceExisting?: boolean;
   }): { project: ProjectSummary; importedNodes: number; importedEdges: number } {
-    const parsed = parseMarkdownToGraph(input.markdown);
-    const doc = this.read();
-    const now = Date.now();
-    let project: ProjectRecord;
+    return this.withStoreLock(() => {
+      const parsed = parseMarkdownToGraph(input.markdown);
+      const doc = this.read();
+      const now = Date.now();
+      let project: ProjectRecord;
 
-    if (input.projectId) {
-      project = this.findProjectOrThrow(doc, input.projectId);
-      if (input.replaceExisting) {
-        project.nodes = parsed.nodes;
-        project.edges = parsed.edges;
+      if (input.projectId) {
+        project = this.findProjectOrThrow(doc, input.projectId);
+        if (input.replaceExisting) {
+          project.nodes = parsed.nodes;
+          project.edges = parsed.edges;
+        } else {
+          const maxY =
+            project.nodes.length > 0
+              ? Math.max(...project.nodes.map((n) => n.y + (n.height || NODE_HEIGHT))) + GRID_SIZE * 4
+              : 0;
+          const shiftedNodes = parsed.nodes.map((n) => ({ ...n, y: n.y + maxY }));
+          project.nodes.push(...shiftedNodes);
+          project.edges.push(...parsed.edges);
+        }
+        project.updatedAt = now;
       } else {
-        const maxY =
-          project.nodes.length > 0
-            ? Math.max(...project.nodes.map((n) => n.y + (n.height || NODE_HEIGHT))) + GRID_SIZE * 4
-            : 0;
-        const shiftedNodes = parsed.nodes.map((n) => ({ ...n, y: n.y + maxY }));
-        project.nodes.push(...shiftedNodes);
-        project.edges.push(...parsed.edges);
+        project = {
+          id: crypto.randomUUID(),
+          name: input.projectName?.trim() || parsed.inferredName || 'Imported Plan',
+          ownerUsername: 't3-agent',
+          createdAt: now,
+          updatedAt: now,
+          teamMembers: [],
+          teamMemberUsernames: [],
+          nodes: parsed.nodes,
+          edges: parsed.edges,
+          proposals: [],
+        };
+        doc.projects.push(project);
       }
-      project.updatedAt = now;
-    } else {
-      project = {
-        id: crypto.randomUUID(),
-        name: input.projectName?.trim() || parsed.inferredName || 'Imported Plan',
-        ownerUsername: 't3-agent',
-        createdAt: now,
-        updatedAt: now,
-        teamMembers: [],
-        teamMemberUsernames: [],
-        nodes: parsed.nodes,
-        edges: parsed.edges,
-      };
-      doc.projects.push(project);
-    }
 
-    this.write(doc);
-    return {
-      project: summarizeProject(project),
-      importedNodes: parsed.nodes.length,
-      importedEdges: parsed.edges.length,
-    };
+      this.write(doc);
+      return {
+        project: summarizeProject(project),
+        importedNodes: parsed.nodes.length,
+        importedEdges: parsed.edges.length,
+      };
+    });
   }
 }
