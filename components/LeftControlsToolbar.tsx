@@ -1,64 +1,175 @@
-
 import React from 'react';
-import { GridIcon, MaximizeIcon, ZoomInIcon, ZoomOutIcon, UndoIcon, RedoIcon, SquaresPlusIcon } from './icons'; // Added SquaresPlusIcon
+import {
+  GridIcon,
+  MaximizeIcon,
+  ZoomInIcon,
+  ZoomOutIcon,
+  UndoIcon,
+  RedoIcon,
+  SquaresPlusIcon,
+  TrashIcon,
+} from './icons';
 
 interface LeftControlsToolbarProps {
+  showGrid?: boolean;
+  zoomPercent?: number;
   onToggleGrid: () => void;
   onZoomIn: () => void;
   onZoomOut: () => void;
+  onResetZoom?: () => void;
   onFitToScreen: () => void;
   onUndo: () => void;
   onRedo: () => void;
   canUndo: boolean;
   canRedo: boolean;
-  onAutoLayoutNodes: () => void; // New prop
-  nodesCount: number; // New prop
+  onAutoLayoutNodes: () => void;
+  onClearCanvas?: () => void;
+  nodesCount: number;
+  edgesCount?: number;
 }
 
+const Divider: React.FC = () => (
+  <div className="w-px h-5 bg-white/[0.08] mx-0.5 flex-shrink-0" />
+);
+
 const LeftControlsToolbar: React.FC<LeftControlsToolbarProps> = ({
+  showGrid = true,
+  zoomPercent = 100,
   onToggleGrid,
   onZoomIn,
   onZoomOut,
+  onResetZoom,
   onFitToScreen,
   onUndo,
   onRedo,
   canUndo,
   canRedo,
-  onAutoLayoutNodes, // New prop
-  nodesCount, // New prop
+  onAutoLayoutNodes,
+  onClearCanvas,
+  nodesCount,
+  edgesCount = 0,
 }) => {
-  const iconButtonClass = "p-2.5 rounded-md text-dark-text-secondary hover:text-dark-text-primary hover:bg-dark-card transition-colors duration-150 disabled:opacity-50 disabled:cursor-not-allowed";
+  const btnClass =
+    'p-2 rounded-lg text-[#9CA3B2] hover:text-[#F3F4F6] hover:bg-white/[0.07] transition-colors duration-150 disabled:opacity-35 disabled:cursor-not-allowed disabled:hover:bg-transparent disabled:hover:text-[#9CA3B2] focus:outline-none focus:ring-1 focus:ring-accent/60';
 
   return (
-    <aside className="bg-dark-bg p-2 border-r border-dark-border flex flex-col items-center space-y-3 shadow-md">
-      <button onClick={onToggleGrid} className={iconButtonClass} title="Toggle Grid">
-        <GridIcon className="w-5 h-5" />
-      </button>
-      <button onClick={onZoomIn} className={iconButtonClass} title="Zoom In">
-        <ZoomInIcon className="w-5 h-5" />
-      </button>
-      <button onClick={onZoomOut} className={iconButtonClass} title="Zoom Out">
-        <ZoomOutIcon className="w-5 h-5" />
-      </button>
-      <button onClick={onFitToScreen} className={iconButtonClass} title="Fit to Screen" disabled={nodesCount === 0}>
-        <MaximizeIcon className="w-5 h-5" />
-      </button>
-      <button 
-        onClick={onAutoLayoutNodes} 
-        className={iconButtonClass} 
-        title="Auto-Layout Nodes"
-        disabled={nodesCount < 1} // Changed to allow layout for single node (centers it)
+    <>
+      {/* Subtle bottom-left canvas telemetry */}
+      <div className="absolute bottom-5 left-5 z-20 hidden sm:flex items-center gap-2.5 px-3 py-1.5 rounded-lg bg-[#111319]/85 backdrop-blur-md border border-white/[0.07] text-[11px] pointer-events-none select-none shadow-[0_8px_24px_rgba(0,0,0,0.4)]">
+        <span className="font-mono text-[#9CA3B2]">
+          {nodesCount} {nodesCount === 1 ? 'node' : 'nodes'} · {edgesCount} {edgesCount === 1 ? 'edge' : 'edges'}
+        </span>
+        <span className="text-white/[0.15]">|</span>
+        <span className="text-[#646C7E]">Alt+Drag pan · Scroll zoom</span>
+      </div>
+
+      {/* Floating bottom-center frosted studio dock */}
+      <div
+        role="toolbar"
+        aria-label="Canvas controls"
+        className="absolute bottom-5 left-1/2 -translate-x-1/2 z-20 flex items-center gap-0.5 px-2 py-1.5 rounded-xl bg-[#13151C]/92 backdrop-blur-md border border-white/[0.09] shadow-[0_12px_36px_rgba(0,0,0,0.58)]"
       >
-        <SquaresPlusIcon className="w-5 h-5" />
-      </button>
-      <div className="flex-grow"></div> {/* Spacer */}
-      <button onClick={onUndo} className={iconButtonClass} title="Undo" disabled={!canUndo}>
-        <UndoIcon className="w-5 h-5" />
-      </button>
-      <button onClick={onRedo} className={iconButtonClass} title="Redo" disabled={!canRedo}>
-        <RedoIcon className="w-5 h-5" />
-      </button>
-    </aside>
+        <button
+          type="button"
+          onClick={onToggleGrid}
+          className={`${btnClass} ${showGrid ? '!text-[#60A5FA] bg-accent/12 hover:bg-accent/18' : ''}`}
+          title="Toggle Dot Grid"
+          aria-pressed={showGrid}
+          aria-label="Toggle Grid"
+        >
+          <GridIcon className="w-4 h-4" />
+        </button>
+        <button
+          type="button"
+          onClick={onAutoLayoutNodes}
+          className={btnClass}
+          title="Auto-Layout Nodes"
+          aria-label="Auto-Layout Nodes"
+          disabled={nodesCount < 1}
+        >
+          <SquaresPlusIcon className="w-4 h-4" />
+        </button>
+        <button
+          type="button"
+          onClick={onFitToScreen}
+          className={btnClass}
+          title="Fit to Screen"
+          aria-label="Fit to Screen"
+          disabled={nodesCount === 0}
+        >
+          <MaximizeIcon className="w-4 h-4" />
+        </button>
+
+        <Divider />
+
+        <button
+          type="button"
+          onClick={onZoomOut}
+          className={btnClass}
+          title="Zoom Out"
+          aria-label="Zoom Out"
+        >
+          <ZoomOutIcon className="w-4 h-4" />
+        </button>
+        <button
+          type="button"
+          onClick={onResetZoom}
+          className="px-2 py-1 rounded-md font-mono text-[11.5px] font-medium text-[#C5CBD8] hover:text-white hover:bg-white/[0.07] transition-colors min-w-[50px] text-center"
+          title="Reset Zoom to 100%"
+          aria-label="Reset zoom"
+        >
+          {zoomPercent}%
+        </button>
+        <button
+          type="button"
+          onClick={onZoomIn}
+          className={btnClass}
+          title="Zoom In"
+          aria-label="Zoom In"
+        >
+          <ZoomInIcon className="w-4 h-4" />
+        </button>
+
+        <Divider />
+
+        <button
+          type="button"
+          onClick={onUndo}
+          className={btnClass}
+          title="Undo (Ctrl/Cmd+Z)"
+          aria-label="Undo"
+          disabled={!canUndo}
+        >
+          <UndoIcon className="w-4 h-4" />
+        </button>
+        <button
+          type="button"
+          onClick={onRedo}
+          className={btnClass}
+          title="Redo (Ctrl/Cmd+Shift+Z)"
+          aria-label="Redo"
+          disabled={!canRedo}
+        >
+          <RedoIcon className="w-4 h-4" />
+        </button>
+
+        {onClearCanvas && (
+          <>
+            <Divider />
+            <button
+              type="button"
+              onClick={onClearCanvas}
+              className="p-2 rounded-lg text-[#7E8799] hover:text-rose-400 hover:bg-rose-500/10 transition-colors duration-150 disabled:opacity-35 disabled:cursor-not-allowed focus:outline-none focus:ring-1 focus:ring-rose-500/50"
+              title="Clear Canvas"
+              aria-label="Clear Canvas"
+              disabled={nodesCount === 0}
+            >
+              <TrashIcon className="w-4 h-4" />
+            </button>
+          </>
+        )}
+      </div>
+    </>
   );
 };
 

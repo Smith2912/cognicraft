@@ -1,18 +1,29 @@
-
-import React, { useState } from 'react';
-import { 
-  PlusIcon, LogoutIcon, GithubIcon, TrashIcon, 
-  ShareIcon as SwitchIcon, CogIcon as EditIcon, UserCircleIcon,
-  FolderIcon, CreditCardIcon, ArrowDownTrayIcon, PaintBrushIcon, AcademicCapIcon,
-  ProIcon, DocumentTextIcon, CheckIcon
-} from './icons'; 
+import React, { useState, useEffect } from 'react';
+import {
+  PlusIcon,
+  LogoutIcon,
+  GithubIcon,
+  TrashIcon,
+  CogIcon as EditIcon,
+  UserCircleIcon,
+  FolderIcon,
+  ArrowDownTrayIcon,
+  AcademicCapIcon,
+  DocumentTextIcon,
+  CheckIcon,
+  ClipboardIcon,
+  XMarkIcon,
+  ArrowUpRightIcon,
+} from './icons';
 import { User, Project, AiAction } from '../types';
 import { isSafeHttpUrl } from '../services/urlUtils';
+
+type SettingsTab = 'projects' | 'export' | 'account' | 'automation';
 
 interface EditableProjectDetails {
   name: string;
   githubRepoUrl: string;
-  teamMemberUsernames: string; // Comma-separated string for input (legacy)
+  teamMemberUsernames: string;
 }
 
 interface EditableTeamMember {
@@ -28,14 +39,19 @@ interface SettingsPanelProps {
   onGitHubOAuthLogin: () => void;
   onLogin: (username: string) => void;
   onLogout: () => void;
-  projects: Project[]; 
-  currentProjectId: string | null; 
-  onCreateProject: (projectName: string) => void; 
-  onSwitchProject: (projectId: string) => void; 
-  onDeleteProject: (projectId: string) => void; 
-  onUpdateProjectDetails: (projectId: string, updates: Partial<Pick<Project, 'name' | 'githubRepoUrl' | 'teamMemberUsernames' | 'teamMembers'>>) => void;
-  onExportMarkdown: () => void; 
-  currentNodesCount: number; 
+  projects: Project[];
+  currentProjectId: string | null;
+  onCreateProject: (projectName: string) => void;
+  onSwitchProject: (projectId: string) => void;
+  onDeleteProject: (projectId: string) => void;
+  onUpdateProjectDetails: (
+    projectId: string,
+    updates: Partial<Pick<Project, 'name' | 'githubRepoUrl' | 'teamMemberUsernames' | 'teamMembers'>>
+  ) => void;
+  onExportMarkdown: () => void;
+  onCopyMarkdown?: () => void;
+  currentNodesCount: number;
+  currentEdgesCount?: number;
   recentOpenclawActions: Array<{ action: string; payload?: any; timestamp: number }>;
   requireAiApproval: boolean;
   onToggleAiApproval: (value: boolean) => void;
@@ -44,32 +60,21 @@ interface SettingsPanelProps {
   onDismissPendingAiAction: (pendingId: string) => void;
 }
 
-interface SettingsSectionProps {
-  title: string;
-  icon: React.ReactNode;
-  children: React.ReactNode;
-}
+const SPEC_CONVENTIONS = [
+  { pattern: 'Technology Stack', section: '1. Core Technologies' },
+  { pattern: 'Data Model: <Entity>', section: '2. Data Models' },
+  { pattern: 'API: <METHOD /path>', section: '3. API Endpoints' },
+  { pattern: 'Authentication Strategy', section: '4. Auth & RBAC' },
+  { pattern: 'Key Considerations', section: '6. Considerations' },
+];
 
-const SettingsSection: React.FC<SettingsSectionProps> = ({ title, icon, children }) => (
-  <div className="bg-dark-card p-4 rounded-lg border border-dark-border shadow-sm">
-    <div className="flex items-center text-dark-text-secondary mb-3">
-      {icon}
-      <h3 className="text-md font-semibold ml-2">{title}</h3>
-    </div>
-    <div className="space-y-3">
-      {children}
-    </div>
-  </div>
-);
-
-
-const SettingsPanel = ({ 
-  isOpen, 
-  onClose, 
-  currentUser, 
+const SettingsPanel = ({
+  isOpen,
+  onClose,
+  currentUser,
   isBackendAuthenticated,
   onGitHubOAuthLogin,
-  onLogin, 
+  onLogin,
   onLogout,
   projects,
   currentProjectId,
@@ -78,7 +83,9 @@ const SettingsPanel = ({
   onDeleteProject,
   onUpdateProjectDetails,
   onExportMarkdown,
+  onCopyMarkdown,
   currentNodesCount,
+  currentEdgesCount = 0,
   recentOpenclawActions,
   requireAiApproval,
   onToggleAiApproval,
@@ -86,22 +93,48 @@ const SettingsPanel = ({
   onApplyPendingAiAction,
   onDismissPendingAiAction,
 }: SettingsPanelProps): React.JSX.Element | null => {
+  const [activeTab, setActiveTab] = useState<SettingsTab>('projects');
   const [githubUsername, setGithubUsername] = useState('');
   const [newProjectName, setNewProjectName] = useState('');
   const [editingProjectId, setEditingProjectId] = useState<string | null>(null);
-  const [editableProjectData, setEditableProjectData] = useState<EditableProjectDetails>({ name: '', githubRepoUrl: '', teamMemberUsernames: '' });
+  const [editableProjectData, setEditableProjectData] = useState<EditableProjectDetails>({
+    name: '',
+    githubRepoUrl: '',
+    teamMemberUsernames: '',
+  });
   const [editableTeamMembers, setEditableTeamMembers] = useState<EditableTeamMember[]>([]);
+  const [copiedId, setCopiedId] = useState(false);
+  const [copiedSpec, setCopiedSpec] = useState(false);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    const handleEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    document.addEventListener('keydown', handleEsc);
+    return () => document.removeEventListener('keydown', handleEsc);
+  }, [isOpen, onClose]);
+
+  if (!isOpen) return null;
+
+  const handleCopyProjectId = () => {
+    if (!currentProjectId) return;
+    navigator.clipboard?.writeText(currentProjectId).then(() => {
+      setCopiedId(true);
+      window.setTimeout(() => setCopiedId(false), 1800);
+    }).catch(() => {});
+  };
+
+  const handleCopySpec = () => {
+    onCopyMarkdown?.();
+    setCopiedSpec(true);
+    window.setTimeout(() => setCopiedSpec(false), 1800);
+  };
 
   const handleLoginClick = () => {
     if (githubUsername.trim()) {
       onLogin(githubUsername.trim());
-      setGithubUsername(''); 
-    }
-  };
-  
-  const handleUsernameKeyPress = (e: React.KeyboardEvent<HTMLInputElement>) => {
-    if (e.key === 'Enter') {
-      handleLoginClick();
+      setGithubUsername('');
     }
   };
 
@@ -112,444 +145,625 @@ const SettingsPanel = ({
     }
   };
 
-  const handleNewProjectNameKeyPress = (e: React.KeyboardEvent<HTMLInputElement>) => {
-    if (e.key === 'Enter') {
-        handleCreateProjectClick();
-    }
-  };
-
   const handleEditProject = (project: Project) => {
     setEditingProjectId(project.id);
     setEditableProjectData({
       name: project.name,
       githubRepoUrl: project.githubRepoUrl || '',
-      teamMemberUsernames: (project.teamMemberUsernames || []).join(', ')
+      teamMemberUsernames: (project.teamMemberUsernames || []).join(', '),
     });
-
     const members = project.teamMembers?.length
       ? project.teamMembers
-      : (project.teamMemberUsernames || []).map(username => ({ username, role: 'editor' as const }));
+      : (project.teamMemberUsernames || []).map((username) => ({ username, role: 'editor' as const }));
     setEditableTeamMembers(members);
   };
 
   const handleSaveProjectDetails = () => {
     if (!editingProjectId) return;
-    const usernamesArray = editableProjectData.teamMemberUsernames.split(',')
-      .map(u => u.trim()).filter(u => u);
+    const usernamesArray = editableProjectData.teamMemberUsernames
+      .split(',')
+      .map((u) => u.trim())
+      .filter(Boolean);
 
     const normalizedMembers = editableTeamMembers.length
-      ? editableTeamMembers.map(member => ({
-          username: member.username.trim(),
-          role: member.role
-        })).filter(member => member.username)
-      : usernamesArray.map(username => ({ username, role: 'editor' as const }));
-    
+      ? editableTeamMembers
+          .map((member) => ({ username: member.username.trim(), role: member.role }))
+          .filter((member) => member.username)
+      : usernamesArray.map((username) => ({ username, role: 'editor' as const }));
+
     onUpdateProjectDetails(editingProjectId, {
-      name: editableProjectData.name.trim() || "Untitled Project", 
+      name: editableProjectData.name.trim() || 'Untitled Project',
       githubRepoUrl: editableProjectData.githubRepoUrl.trim(),
-      teamMemberUsernames: normalizedMembers.map(member => member.username),
+      teamMemberUsernames: normalizedMembers.map((m) => m.username),
       teamMembers: normalizedMembers,
     });
     setEditingProjectId(null);
   };
 
-  const handleCancelEdit = () => {
-    setEditingProjectId(null);
-  };
-
-  const handleAddTeamMember = () => {
-    setEditableTeamMembers(prev => [...prev, { username: '', role: 'editor' }]);
-  };
-
-  const handleTeamMemberChange = (index: number, field: 'username' | 'role', value: string) => {
-    setEditableTeamMembers(prev => prev.map((member, idx) => (
-      idx === index ? { ...member, [field]: value } : member
-    )));
-  };
-
-  const handleRemoveTeamMember = (index: number) => {
-    setEditableTeamMembers(prev => prev.filter((_, idx) => idx !== index));
-  };
-  
-  const handleEditableInputChange = (e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) => {
-    const { name, value } = e.target;
-    setEditableProjectData(prev => ({ ...prev, [name]: value }));
-  };
-
-
-  if (!isOpen) {
-    return null;
-  }
-  
-  const proBenefits = [
-    "Unlimited Projects & Canvases",
-    "Advanced AI Capabilities & Higher Usage Limits",
-    "Expanded Version History & Recovery Options",
-    "Priority Email Support",
-    "Exclusive Pro Node Templates & Icons",
-    "Advanced Team Collaboration Features",
+  const navItems: Array<{ id: SettingsTab; label: string; icon: React.ReactNode; badge?: number }> = [
+    { id: 'projects', label: 'Projects', icon: <FolderIcon className="w-4 h-4" /> },
+    { id: 'export', label: 'Export & Spec', icon: <DocumentTextIcon className="w-4 h-4" /> },
+    { id: 'account', label: 'Account & Sync', icon: <UserCircleIcon className="w-4 h-4" /> },
+    {
+      id: 'automation',
+      label: 'AI & Automation',
+      icon: <AcademicCapIcon className="w-4 h-4" />,
+      badge: pendingAiActions.length || undefined,
+    },
   ];
 
+  const inputClass =
+    'w-full px-3 py-2 bg-[#161820] border border-white/[0.08] rounded-lg text-[12.5px] text-[#F3F4F6] placeholder-[#646C7E] focus:outline-none focus:border-accent/60 transition-colors';
+
   return (
-    <div 
-      className="fixed inset-0 bg-black/75 flex items-center justify-center z-50 transition-opacity duration-300 ease-in-out"
-      onClick={onClose} 
+    <div
+      className="fixed inset-0 bg-[#050608]/75 backdrop-blur-sm flex items-center justify-center z-50 p-4"
+      onClick={onClose}
       role="dialog"
       aria-modal="true"
       aria-labelledby="settings-panel-title"
     >
-      <div 
-        className="bg-dark-surface text-dark-text-primary p-6 rounded-xl shadow-2xl w-full max-w-xl mx-4 transform scale-95 opacity-0 animate-fadeInScaleUp overflow-y-auto max-h-[90vh]"
-        onClick={(e) => e.stopPropagation()} 
+      <div
+        className="w-full max-w-3xl h-[600px] max-h-[86vh] bg-[#12141B] border border-white/[0.09] rounded-2xl shadow-[0_24px_64px_rgba(0,0,0,0.72)] flex overflow-hidden animate-fadeInScaleUp"
+        onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex justify-between items-center mb-6 pb-4 border-b border-dark-border">
-          <h2 id="settings-panel-title" className="text-2xl font-semibold">Application Settings</h2>
-          <button 
-            onClick={onClose} 
-            className="p-1.5 rounded-full text-dark-text-secondary hover:text-dark-text-primary hover:bg-dark-card transition-colors"
-            aria-label="Close settings panel"
-          >
-            <PlusIcon className="w-6 h-6 transform rotate-45" />
-          </button>
-        </div>
-        
-        <div className="space-y-6">
-          <SettingsSection title="AI Safety" icon={<AcademicCapIcon className="w-5 h-5" />}>
-            <label className="flex items-center justify-between text-sm">
-              <span>Require approval before applying AI actions</span>
-              <input
-                type="checkbox"
-                checked={requireAiApproval}
-                onChange={(e) => onToggleAiApproval(e.target.checked)}
-                className="h-4 w-4"
-              />
-            </label>
-            {requireAiApproval && pendingAiActions.length > 0 && (
-              <div className="text-xs text-dark-text-secondary space-y-2">
-                <div className="font-semibold text-dark-text-primary">Pending AI actions</div>
-                {pendingAiActions.map(item => (
-                  <div key={item.id} className="p-2 bg-dark-surface rounded-md border border-dark-border space-y-1.5">
-                    <div className="text-dark-text-primary font-medium">{item.actions.length} action(s)</div>
-                    <ul className="list-disc list-inside space-y-0.5 text-dark-text-secondary">
-                      {item.actions.map((action, idx) => (
-                        <li key={idx}>
-                          {action.action === 'CREATE_NODE'
-                            ? `Create node: ${action.title}`
-                            : `Create ${action.subtasks.length} subtask(s) under "${action.parentNodeTitle}"`}
-                        </li>
-                      ))}
-                    </ul>
-                    <div className="flex items-center space-x-2 pt-1">
-                      <button
-                        type="button"
-                        onClick={() => onApplyPendingAiAction(item.id)}
-                        className="text-xs px-2.5 py-1 rounded-md bg-dark-accent hover:bg-dark-accent-hover text-white"
-                      >
-                        Apply
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => onDismissPendingAiAction(item.id)}
-                        className="text-xs px-2.5 py-1 rounded-md bg-dark-card hover:bg-dark-border text-dark-text-secondary"
-                      >
-                        Dismiss
-                      </button>
+        {/* Left Navigation */}
+        <nav className="w-48 bg-[#0E1016] border-r border-white/[0.07] p-3 flex flex-col flex-shrink-0">
+          <div className="px-2.5 pt-1 pb-3">
+            <h2 id="settings-panel-title" className="text-[13px] font-semibold text-[#F3F4F6]">
+              Settings
+            </h2>
+            <p className="text-[11px] text-[#646C7E] mt-0.5">Workspace & export</p>
+          </div>
+          <div className="space-y-0.5 flex-1">
+            {navItems.map((item) => {
+              const active = activeTab === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => setActiveTab(item.id)}
+                  className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg text-[12.5px] font-medium transition-colors ${
+                    active
+                      ? 'bg-white/[0.08] text-[#F3F4F6]'
+                      : 'text-[#8E96A8] hover:text-[#E5E7EB] hover:bg-white/[0.04]'
+                  }`}
+                >
+                  <span className="flex items-center gap-2 min-w-0">
+                    <span className={active ? 'text-[#60A5FA]' : 'text-[#646C7E]'}>{item.icon}</span>
+                    <span className="truncate">{item.label}</span>
+                  </span>
+                  {item.badge !== undefined && (
+                    <span className="px-1.5 py-0.5 rounded-full bg-amber-500/20 text-amber-300 font-mono text-[10px] leading-none">
+                      {item.badge}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+          <div className="pt-2 border-t border-white/[0.06] px-2.5 text-[10.5px] text-[#646C7E]">
+            Press <kbd className="font-mono px-1 py-0.5 rounded bg-white/[0.06] text-[#9CA3B2]">Esc</kbd> to close
+          </div>
+        </nav>
+
+        {/* Right Content */}
+        <div className="flex-1 flex flex-col min-w-0">
+          {/* Content Header */}
+          <div className="h-14 px-6 border-b border-white/[0.07] flex items-center justify-between flex-shrink-0">
+            <div>
+              <h3 className="text-[14px] font-semibold text-[#F3F4F6]">
+                {navItems.find((n) => n.id === activeTab)?.label}
+              </h3>
+            </div>
+            <button
+              type="button"
+              onClick={onClose}
+              className="w-8 h-8 rounded-lg flex items-center justify-center text-[#7E8799] hover:text-white hover:bg-white/[0.07] transition-colors"
+              aria-label="Close settings panel"
+            >
+              <XMarkIcon className="w-4 h-4" />
+            </button>
+          </div>
+
+          {/* Tab Body */}
+          <div className="flex-1 overflow-y-auto p-6 space-y-5 min-h-0">
+            {/* PROJECTS TAB */}
+            {activeTab === 'projects' && (
+              <>
+                <div className="flex items-center justify-between gap-3 p-3 rounded-xl bg-[#161820] border border-white/[0.07]">
+                  <div className="min-w-0">
+                    <div className="text-[10.5px] font-medium uppercase tracking-wider text-[#646C7E]">
+                      Active Project ID
+                    </div>
+                    <div className="font-mono text-[12px] text-[#C5CBD8] truncate mt-0.5">
+                      {currentProjectId || 'No project selected'}
                     </div>
                   </div>
-                ))}
-              </div>
-            )}
-          </SettingsSection>
-          {/* Account Section */}
-          <SettingsSection title="Account" icon={<UserCircleIcon className="w-5 h-5" />}>
-            {currentUser ? (
-              <div className="flex items-center justify-between p-3 bg-dark-surface rounded-md ">
-                <div className="flex items-center space-x-3">
-                  <img src={currentUser.avatarUrl} alt={currentUser.username} className="w-10 h-10 rounded-full border-2 border-dark-accent" />
-                  <div>
-                    <p className="text-sm font-medium">{currentUser.username}</p>
-                    <p className="text-xs text-dark-text-secondary">
-                      {isBackendAuthenticated ? 'Signed in with GitHub' : 'Local offline profile'}
+                  {currentProjectId && (
+                    <button
+                      type="button"
+                      onClick={handleCopyProjectId}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-white/[0.05] hover:bg-white/[0.09] border border-white/[0.08] text-[11.5px] font-medium text-[#D5DAE5] transition-colors flex-shrink-0"
+                    >
+                      {copiedId ? <CheckIcon className="w-3.5 h-3.5 text-emerald-400" /> : <ClipboardIcon className="w-3.5 h-3.5" />}
+                      <span>{copiedId ? 'Copied' : 'Copy'}</span>
+                    </button>
+                  )}
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <input
+                    type="text"
+                    value={newProjectName}
+                    onChange={(e) => setNewProjectName(e.target.value)}
+                    onKeyDown={(e) => e.key === 'Enter' && handleCreateProjectClick()}
+                    placeholder="New project name..."
+                    className={inputClass}
+                    aria-label="New project name"
+                  />
+                  <button
+                    type="button"
+                    onClick={handleCreateProjectClick}
+                    disabled={!newProjectName.trim()}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#F3F4F6] hover:bg-white text-[#0B0C0F] text-[12.5px] font-semibold transition-colors disabled:opacity-35 flex-shrink-0"
+                  >
+                    <PlusIcon className="w-3.5 h-3.5" />
+                    <span>Create</span>
+                  </button>
+                </div>
+
+                <div className="space-y-2.5">
+                  {projects.length > 0 ? (
+                    projects.map((project) => {
+                      const isActive = project.id === currentProjectId;
+                      const memberList = project.teamMembers?.length
+                        ? project.teamMembers
+                        : (project.teamMemberUsernames || []).map((u) => ({ username: u, role: 'editor' as const }));
+
+                      return (
+                        <div
+                          key={project.id}
+                          className={`p-4 rounded-xl border transition-colors ${
+                            isActive
+                              ? 'bg-[#171C28] border-accent/40'
+                              : 'bg-[#161820] border-white/[0.07] hover:border-white/[0.14]'
+                          }`}
+                        >
+                          {editingProjectId === project.id ? (
+                            <div className="space-y-3">
+                              <div className="space-y-1">
+                                <label className="text-[11px] font-medium text-[#7E8799]">Project Name</label>
+                                <input
+                                  type="text"
+                                  value={editableProjectData.name}
+                                  onChange={(e) => setEditableProjectData((p) => ({ ...p, name: e.target.value }))}
+                                  className={inputClass}
+                                />
+                              </div>
+                              <div className="space-y-1">
+                                <label className="text-[11px] font-medium text-[#7E8799]">GitHub Repository URL</label>
+                                <input
+                                  type="text"
+                                  value={editableProjectData.githubRepoUrl}
+                                  onChange={(e) => setEditableProjectData((p) => ({ ...p, githubRepoUrl: e.target.value }))}
+                                  placeholder="https://github.com/org/repo"
+                                  className={`${inputClass} font-mono text-[12px]`}
+                                />
+                              </div>
+                              <div className="space-y-1.5">
+                                <label className="text-[11px] font-medium text-[#7E8799]">Team Members</label>
+                                {editableTeamMembers.map((member, index) => (
+                                  <div key={index} className="flex items-center gap-2">
+                                    <input
+                                      type="text"
+                                      value={member.username}
+                                      onChange={(e) =>
+                                        setEditableTeamMembers((prev) =>
+                                          prev.map((m, idx) => (idx === index ? { ...m, username: e.target.value } : m))
+                                        )
+                                      }
+                                      placeholder="GitHub username"
+                                      className={`${inputClass} flex-1 py-1.5`}
+                                    />
+                                    <select
+                                      value={member.role}
+                                      onChange={(e) =>
+                                        setEditableTeamMembers((prev) =>
+                                          prev.map((m, idx) =>
+                                            idx === index ? { ...m, role: e.target.value as 'editor' | 'viewer' } : m
+                                          )
+                                        )
+                                      }
+                                      className="px-2.5 py-1.5 bg-[#161820] border border-white/[0.08] rounded-lg text-[12px] text-[#F3F4F6] focus:outline-none focus:border-accent/60"
+                                    >
+                                      <option value="editor">Editor</option>
+                                      <option value="viewer">Viewer</option>
+                                    </select>
+                                    <button
+                                      type="button"
+                                      onClick={() => setEditableTeamMembers((prev) => prev.filter((_, idx) => idx !== index))}
+                                      className="px-2 py-1.5 text-[11.5px] text-rose-400 hover:text-rose-300"
+                                    >
+                                      Remove
+                                    </button>
+                                  </div>
+                                ))}
+                                <button
+                                  type="button"
+                                  onClick={() => setEditableTeamMembers((prev) => [...prev, { username: '', role: 'editor' }])}
+                                  className="text-[11.5px] font-medium text-[#60A5FA] hover:text-[#93C5FD]"
+                                >
+                                  + Add collaborator
+                                </button>
+                              </div>
+                              <div className="flex justify-end gap-2 pt-2 border-t border-white/[0.06]">
+                                <button
+                                  type="button"
+                                  onClick={() => setEditingProjectId(null)}
+                                  className="px-3 py-1.5 rounded-lg bg-white/[0.05] hover:bg-white/[0.09] text-[12px] text-[#C5CBD8]"
+                                >
+                                  Cancel
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={handleSaveProjectDetails}
+                                  className="px-3 py-1.5 rounded-lg bg-[#F3F4F6] hover:bg-white text-[#0B0C0F] text-[12px] font-semibold"
+                                >
+                                  Save Changes
+                                </button>
+                              </div>
+                            </div>
+                          ) : (
+                            <div className="flex items-start justify-between gap-3">
+                              <div className="min-w-0 space-y-2">
+                                <div className="flex items-center gap-2 min-w-0">
+                                  <span className="text-[13.5px] font-semibold text-[#F3F4F6] truncate">
+                                    {project.name}
+                                  </span>
+                                  {isActive && (
+                                    <span className="text-[10px] font-medium uppercase tracking-wider px-1.5 py-0.5 rounded bg-accent/15 text-[#93C5FD] border border-accent/25 flex-shrink-0">
+                                      Active
+                                    </span>
+                                  )}
+                                  {project.githubRepoUrl && isSafeHttpUrl(project.githubRepoUrl) && (
+                                    <a
+                                      href={project.githubRepoUrl}
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                      className="text-[#7E8799] hover:text-white flex-shrink-0"
+                                      title={project.githubRepoUrl}
+                                    >
+                                      <GithubIcon className="w-3.5 h-3.5" />
+                                    </a>
+                                  )}
+                                </div>
+
+                                {memberList.length > 0 && (
+                                  <div className="flex flex-wrap items-center gap-2">
+                                    <div className="flex -space-x-1.5">
+                                      {memberList.slice(0, 4).map((m) => (
+                                        <img
+                                          key={m.username}
+                                          src={`https://github.com/${m.username.trim()}.png`}
+                                          alt={m.username}
+                                          title={m.username}
+                                          className="w-5 h-5 rounded-full ring-2 ring-[#161820] object-cover"
+                                        />
+                                      ))}
+                                    </div>
+                                    <div className="flex flex-wrap gap-1">
+                                      {memberList.slice(0, 3).map((m) => (
+                                        <span
+                                          key={m.username}
+                                          className="font-mono text-[10.5px] px-1.5 py-0.5 rounded bg-white/[0.04] border border-white/[0.06] text-[#9CA3B2]"
+                                        >
+                                          {m.username} · {m.role}
+                                        </span>
+                                      ))}
+                                      {memberList.length > 3 && (
+                                        <span className="font-mono text-[10.5px] text-[#646C7E]">
+                                          +{memberList.length - 3}
+                                        </span>
+                                      )}
+                                    </div>
+                                  </div>
+                                )}
+                              </div>
+
+                              <div className="flex items-center gap-1 flex-shrink-0">
+                                {!isActive && (
+                                  <button
+                                    type="button"
+                                    onClick={() => onSwitchProject(project.id)}
+                                    className="px-2.5 py-1 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.08] text-[11.5px] font-medium text-[#D5DAE5] transition-colors"
+                                  >
+                                    Open
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() => handleEditProject(project)}
+                                  className="p-1.5 rounded-lg text-[#7E8799] hover:text-white hover:bg-white/[0.07] transition-colors"
+                                  title="Edit project details"
+                                  aria-label="Edit project details"
+                                >
+                                  <EditIcon className="w-4 h-4" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => onDeleteProject(project.id)}
+                                  disabled={projects.length <= 1 && isActive}
+                                  className="p-1.5 rounded-lg text-[#7E8799] hover:text-rose-400 hover:bg-rose-500/10 transition-colors disabled:opacity-30 disabled:cursor-not-allowed"
+                                  title="Delete project"
+                                  aria-label="Delete project"
+                                >
+                                  <TrashIcon className="w-4 h-4" />
+                                </button>
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })
+                  ) : (
+                    <p className="text-[12.5px] text-[#646C7E] text-center py-6">
+                      No projects yet. Create one above to get started.
                     </p>
+                  )}
+                </div>
+              </>
+            )}
+
+            {/* EXPORT & SPEC TAB */}
+            {activeTab === 'export' && (
+              <>
+                <div className="p-4 rounded-xl bg-[#161820] border border-white/[0.08] space-y-4">
+                  <div className="flex items-start justify-between gap-4">
+                    <div>
+                      <h4 className="text-[13.5px] font-semibold text-[#F3F4F6]">
+                        Export Markdown Spec for T3 Code & Any IDE
+                      </h4>
+                      <p className="text-[12.5px] text-[#9CA3B2] mt-1 leading-relaxed">
+                        Generate a structured, GitHub-Flavored Markdown blueprint ready to drop into a T3 Code thread, Cursor, VS Code, Claude Code, or Codex session.
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-2">
+                    <span className="font-mono text-[11px] px-2 py-1 rounded-md bg-white/[0.04] border border-white/[0.07] text-[#C5CBD8]">
+                      {currentNodesCount} {currentNodesCount === 1 ? 'node' : 'nodes'}
+                    </span>
+                    <span className="font-mono text-[11px] px-2 py-1 rounded-md bg-white/[0.04] border border-white/[0.07] text-[#C5CBD8]">
+                      {currentEdgesCount} {currentEdgesCount === 1 ? 'edge' : 'edges'}
+                    </span>
+                    <span className="font-mono text-[11px] px-2 py-1 rounded-md bg-emerald-500/10 border border-emerald-500/20 text-emerald-300">
+                      GFM Markdown
+                    </span>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2 pt-1">
+                    <button
+                      type="button"
+                      onClick={onExportMarkdown}
+                      disabled={!currentProjectId || currentNodesCount === 0}
+                      className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-[#F3F4F6] hover:bg-white text-[#0B0C0F] text-[12.5px] font-semibold transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+                    >
+                      <ArrowDownTrayIcon className="w-4 h-4" />
+                      <span>Download .md Spec</span>
+                    </button>
+                    {onCopyMarkdown && (
+                      <button
+                        type="button"
+                        onClick={handleCopySpec}
+                        disabled={!currentProjectId || currentNodesCount === 0}
+                        className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.09] text-[12.5px] font-medium text-[#E5E7EB] transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+                      >
+                        {copiedSpec ? (
+                          <CheckIcon className="w-4 h-4 text-emerald-400" />
+                        ) : (
+                          <ClipboardIcon className="w-4 h-4 text-[#9CA3B2]" />
+                        )}
+                        <span>{copiedSpec ? 'Copied to Clipboard' : 'Copy Spec'}</span>
+                      </button>
+                    )}
                   </div>
                 </div>
-                <button
-                  onClick={onLogout}
-                  className="flex items-center space-x-1.5 text-sm text-red-400 hover:text-red-300 bg-red-900/30 hover:bg-red-800/50 px-3 py-1.5 rounded-md transition-colors"
-                >
-                  <LogoutIcon className="w-4 h-4" />
-                  <span>Logout</span>
-                </button>
-              </div>
-            ) : (
-              <>
-                <button
-                  type="button"
-                  onClick={onGitHubOAuthLogin}
-                  className="w-full flex items-center justify-center space-x-2 bg-gray-800 hover:bg-gray-700 border border-dark-border text-white font-medium py-2 px-3 rounded-md shadow-sm text-sm transition-colors"
-                >
-                  <GithubIcon className="w-4 h-4" />
-                  <span>Sign in with GitHub (OAuth)</span>
-                </button>
-                <div className="border-t border-dark-border pt-3 mt-2 space-y-2">
-                  <p className="text-xs text-dark-text-secondary">Or set a local offline display profile:</p>
-                  <div className="flex items-center space-x-2">
-                    <input
-                      type="text"
-                      value={githubUsername}
-                      onChange={(e) => setGithubUsername(e.target.value)}
-                      onKeyPress={handleUsernameKeyPress}
-                      placeholder="Local username"
-                      className="flex-grow p-2 bg-dark-surface border border-dark-border rounded-md shadow-sm focus:ring-dark-accent focus:border-dark-accent text-sm"
-                      aria-label="Local offline username"
-                    />
-                    <button
-                      onClick={handleLoginClick}
-                      disabled={!githubUsername.trim()}
-                      className="flex items-center space-x-1.5 bg-gray-700 hover:bg-gray-600 text-white font-medium py-2 px-3 rounded-md shadow-sm text-sm transition-colors disabled:opacity-50"
-                    >
-                      <span>Use Local</span>
-                    </button>
+
+                <div className="p-4 rounded-xl bg-[#161820] border border-white/[0.07] space-y-2.5">
+                  <div className="text-[11px] font-medium uppercase tracking-wider text-[#7E8799]">
+                    Smart Spec Section Conventions
+                  </div>
+                  <div className="divide-y divide-white/[0.05]">
+                    {SPEC_CONVENTIONS.map((item) => (
+                      <div key={item.pattern} className="flex items-center justify-between py-2 text-[12px]">
+                        <code className="font-mono text-[#93C5FD] bg-accent/10 px-1.5 py-0.5 rounded">
+                          {item.pattern}
+                        </code>
+                        <span className="text-[#9CA3B2]">{item.section}</span>
+                      </div>
+                    ))}
                   </div>
                 </div>
               </>
             )}
-          </SettingsSection>
 
-          {/* Projects Section */}
-          <SettingsSection title="Projects" icon={<FolderIcon className="w-5 h-5" />}>
-            <div className="flex items-center justify-between p-2 bg-dark-surface rounded-md border border-dark-border mb-3">
-              <div>
-                <div className="text-xs text-dark-text-secondary">Current Project ID</div>
-                <div className="text-sm font-mono text-dark-text-primary break-all">
-                  {currentProjectId || 'No project selected'}
-                </div>
-              </div>
-              {currentProjectId && (
-                <button
-                  onClick={() => navigator.clipboard?.writeText(currentProjectId).catch(() => {})}
-                  className="text-xs px-2 py-1 rounded-md bg-dark-card hover:bg-dark-border text-dark-text-secondary"
-                >
-                  Copy
-                </button>
-              )}
-            </div>
-            <div className="flex items-center space-x-2 mb-3">
-              <input
-                type="text"
-                value={newProjectName}
-                onChange={(e) => setNewProjectName(e.target.value)}
-                onKeyPress={handleNewProjectNameKeyPress}
-                placeholder="New project name..."
-                className="flex-grow p-2 bg-dark-surface border border-dark-border rounded-md shadow-sm focus:ring-dark-accent focus:border-dark-accent text-sm"
-                aria-label="New project name"
-              />
-              <button
-                onClick={handleCreateProjectClick}
-                disabled={!newProjectName.trim()}
-                className="flex items-center space-x-1.5 bg-dark-accent hover:bg-dark-accent-hover text-white font-medium py-2 px-3 rounded-md shadow-sm text-sm transition-colors disabled:opacity-50"
-              >
-                <PlusIcon className="w-4 h-4" />
-                <span>Create</span>
-              </button>
-            </div>
-            {projects.length > 0 ? (
-              <div className="max-h-60 overflow-y-auto space-y-2 pr-1">
-                {projects.map(project => (
-                  <div key={project.id} className={`p-3 rounded-md border ${project.id === currentProjectId ? 'bg-dark-accent/10 border-dark-accent' : 'bg-dark-surface border-dark-border hover:border-dark-card/70'}`}>
-                    {editingProjectId === project.id ? (
-                      <div className="space-y-2 text-sm">
-                        <div>
-                          <label className="text-xs text-dark-text-secondary block mb-0.5">Project Name</label>
-                          <input type="text" name="name" value={editableProjectData.name} onChange={handleEditableInputChange} className="w-full p-1.5 bg-dark-card border-dark-border rounded-md text-sm"/>
-                        </div>
-                        <div>
-                          <label className="text-xs text-dark-text-secondary block mb-0.5">GitHub Repo URL (Optional)</label>
-                          <input type="text" name="githubRepoUrl" value={editableProjectData.githubRepoUrl} onChange={handleEditableInputChange} placeholder="https://github.com/user/repo" className="w-full p-1.5 bg-dark-card border-dark-border rounded-md text-sm"/>
-                        </div>
-                        <div>
-                          <label className="text-xs text-dark-text-secondary block mb-0.5">Team Members</label>
-                          <div className="space-y-2">
-                            {editableTeamMembers.map((member, index) => (
-                              <div key={index} className="flex items-center space-x-2">
-                                <input
-                                  type="text"
-                                  value={member.username}
-                                  onChange={(e) => handleTeamMemberChange(index, 'username', e.target.value)}
-                                  placeholder="GitHub username"
-                                  className="flex-1 p-1.5 bg-dark-card border-dark-border rounded-md text-sm"
-                                />
-                                <select
-                                  value={member.role}
-                                  onChange={(e) => handleTeamMemberChange(index, 'role', e.target.value)}
-                                  className="p-1.5 bg-dark-card border-dark-border rounded-md text-sm"
-                                >
-                                  <option value="editor">Editor</option>
-                                  <option value="viewer">Viewer</option>
-                                </select>
-                                <button
-                                  type="button"
-                                  onClick={() => handleRemoveTeamMember(index)}
-                                  className="text-xs text-red-400 hover:text-red-300"
-                                >
-                                  Remove
-                                </button>
-                              </div>
-                            ))}
-                            <button
-                              type="button"
-                              onClick={handleAddTeamMember}
-                              className="text-xs text-dark-text-secondary hover:text-dark-text-primary"
-                            >
-                              + Add team member
-                            </button>
-                          </div>
-                        </div>
-                        <div className="flex justify-end space-x-2 mt-2">
-                          <button onClick={handleCancelEdit} className="text-xs px-3 py-1 rounded-md bg-dark-border hover:bg-dark-card/80">Cancel</button>
-                          <button onClick={handleSaveProjectDetails} className="text-xs px-3 py-1 rounded-md bg-dark-accent hover:bg-dark-accent-hover text-white">Save</button>
-                        </div>
+            {/* ACCOUNT & SYNC TAB */}
+            {activeTab === 'account' && (
+              <>
+                {currentUser ? (
+                  <div className="p-4 rounded-xl bg-[#161820] border border-white/[0.08] flex items-center justify-between gap-4">
+                    <div className="flex items-center gap-3 min-w-0">
+                      <img
+                        src={currentUser.avatarUrl}
+                        alt={currentUser.username}
+                        className="w-11 h-11 rounded-full ring-2 ring-white/[0.1] object-cover flex-shrink-0"
+                      />
+                      <div className="min-w-0">
+                        <p className="text-[14px] font-semibold text-[#F3F4F6] truncate">{currentUser.username}</p>
+                        <p className="text-[12px] text-[#9CA3B2]">
+                          {isBackendAuthenticated ? 'Connected via GitHub OAuth (cloud sync active)' : 'Local offline profile (stored in browser)'}
+                        </p>
                       </div>
-                    ) : (
-                      <div className="flex items-start justify-between">
-                        <div className="overflow-hidden mr-2">
-                          <div className="flex items-center">
-                              <span className={`text-sm font-medium mr-2 truncate ${project.id === currentProjectId ? 'text-dark-accent-hover' : ''}`}>{project.name}</span>
-                              {project.githubRepoUrl && isSafeHttpUrl(project.githubRepoUrl) && (
-                                  <a href={project.githubRepoUrl} target="_blank" rel="noopener noreferrer" title={project.githubRepoUrl} className="text-dark-text-secondary hover:text-dark-accent flex-shrink-0">
-                                      <GithubIcon className="w-3.5 h-3.5"/>
-                                  </a>
-                              )}
-                          </div>
-                          {((project.teamMembers && project.teamMembers.length > 0) || (project.teamMemberUsernames && project.teamMemberUsernames.length > 0)) && (
-                              <div className="flex flex-col space-y-1 mt-1.5">
-                                  <div className="flex space-x-1">
-                                    {(project.teamMembers?.length ? project.teamMembers.map(member => member.username) : (project.teamMemberUsernames || [])).slice(0, 5).map(username => (
-                                        <img key={username} src={`https://github.com/${username.trim()}.png`} alt={username} title={username} className="w-4 h-4 rounded-full border border-dark-card"/>
-                                    ))}
-                                    {(project.teamMembers?.length ? project.teamMembers.length : (project.teamMemberUsernames?.length || 0)) > 5 && (
-                                      <span className="text-xs text-dark-text-secondary/70 self-center">+
-                                        {(project.teamMembers?.length ? project.teamMembers.length : (project.teamMemberUsernames?.length || 0)) - 5}
-                                      </span>
-                                    )}
-                                  </div>
-                                  {project.teamMembers && project.teamMembers.length > 0 && (
-                                    <div className="text-xs text-dark-text-secondary">
-                                      {project.teamMembers.slice(0, 3).map(member => `${member.username} (${member.role})`).join(', ')}
-                                      {project.teamMembers.length > 3 && ` +${project.teamMembers.length - 3} more`}
-                                    </div>
-                                  )}
-                              </div>
-                          )}
-                        </div>
-                        <div className="flex items-center space-x-1 flex-shrink-0">
-                          {project.id !== currentProjectId && (
-                            <button 
-                              onClick={() => onSwitchProject(project.id)} 
-                              className="p-1.5 text-blue-400 hover:text-blue-300 rounded-md hover:bg-blue-500/20"
-                              title="Switch to this project" aria-label="Switch to this project"
-                            > <SwitchIcon className="w-4 h-4" /> </button>
-                          )}
-                           <button onClick={() => handleEditProject(project)} className="p-1.5 text-gray-400 hover:text-gray-200 rounded-md hover:bg-gray-500/20" title="Edit project details" aria-label="Edit project details">
-                              <EditIcon className="w-4 h-4" />
-                           </button>
-                          <button 
-                            onClick={() => onDeleteProject(project.id)} 
-                            className="p-1.5 text-red-400 hover:text-red-300 rounded-md hover:bg-red-500/20"
-                            title="Delete project" aria-label="Delete project"
-                            disabled={projects.length <= 1 && project.id === currentProjectId} 
-                          > <TrashIcon className="w-4 h-4" /> </button>
-                        </div>
-                      </div>
-                    )}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={onLogout}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-rose-500/10 hover:bg-rose-500/20 border border-rose-500/20 text-[12px] font-medium text-rose-400 transition-colors flex-shrink-0"
+                    >
+                      <LogoutIcon className="w-3.5 h-3.5" />
+                      <span>Sign out</span>
+                    </button>
                   </div>
-                ))}
-              </div>
-            ) : (
-              <p className="text-xs text-dark-text-secondary/70 text-center py-1">No projects yet. Create one above.</p>
-            )}
-          </SettingsSection>
+                ) : (
+                  <div className="space-y-4">
+                    <div className="p-4 rounded-xl bg-[#161820] border border-white/[0.08] space-y-3">
+                      <div>
+                        <h4 className="text-[13px] font-semibold text-[#F3F4F6]">GitHub Cloud Sync (Optional)</h4>
+                        <p className="text-[12px] text-[#9CA3B2] mt-0.5">
+                          Sign in with GitHub to sync projects, nodes, tags, and team roles to PostgreSQL.
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={onGitHubOAuthLogin}
+                        className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-[#F3F4F6] hover:bg-white text-[#0B0C0F] text-[12.5px] font-semibold transition-colors"
+                      >
+                        <GithubIcon className="w-4 h-4" />
+                        <span>Sign in with GitHub</span>
+                        <ArrowUpRightIcon className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
 
-          {/* Subscription Section */}
-          <SettingsSection title="Subscription" icon={<CreditCardIcon className="w-5 h-5" />}>
-            <div className="text-center mb-4">
-                <p className="text-sm text-dark-text-primary mb-1">
-                    Current Plan: <span className="font-semibold text-sky-400">CogniCraft Free</span>
-                </p>
-                <p className="text-xs text-dark-text-secondary mb-3">
-                    You are currently on the free plan. Upgrade to CogniCraft Pro for powerful enhancements!
-                </p>
-                <button
-                    disabled 
-                    className="w-full flex items-center justify-center space-x-2 bg-purple-600 hover:bg-purple-700 text-white font-semibold py-2.5 px-4 rounded-md shadow-lg text-sm transition-colors disabled:opacity-70 disabled:cursor-not-allowed"
-                    title="CogniCraft Pro - Coming Soon!"
-                >
-                    <ProIcon className="w-4 h-4" />
-                    <span>Upgrade to Pro (Coming Soon)</span>
-                </button>
-            </div>
-            <div className="mt-1 text-left">
-                <p className="text-xs font-medium text-dark-text-secondary mb-2">CogniCraft Pro will include features like:</p>
-                <ul className="space-y-1.5">
-                    {proBenefits.map((benefit, index) => (
-                        <li key={index} className="flex items-start text-xs text-dark-text-primary">
-                            <CheckIcon className="w-3.5 h-3.5 text-green-400 mr-2 mt-0.5 flex-shrink-0" />
-                            <span>{benefit}</span>
-                        </li>
-                    ))}
-                </ul>
-            </div>
-          </SettingsSection>
-          
-          <SettingsSection title="OpenClaw Actions" icon={<AcademicCapIcon className="w-5 h-5" />}>
-            {recentOpenclawActions.length === 0 ? (
-              <p className="text-sm text-dark-text-secondary">No recent OpenClaw actions.</p>
-            ) : (
-              <div className="max-h-48 overflow-y-auto space-y-2 text-xs">
-                {recentOpenclawActions.map((entry, index) => (
-                  <div key={`${entry.timestamp}-${index}`} className="p-2 bg-dark-surface rounded-md border border-dark-border">
-                    <div className="text-dark-text-primary font-semibold">{entry.action}</div>
-                    <div className="text-dark-text-secondary">
-                      {new Date(entry.timestamp).toLocaleTimeString()} — {entry.payload?.title || entry.payload?.parentNodeTitle || ''}
+                    <div className="p-4 rounded-xl bg-[#161820] border border-white/[0.07] space-y-2.5">
+                      <div>
+                        <h4 className="text-[13px] font-semibold text-[#F3F4F6]">Local Offline Profile</h4>
+                        <p className="text-[12px] text-[#9CA3B2] mt-0.5">
+                          Prefer staying completely offline? Set a display username stored only in this browser.
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <input
+                          type="text"
+                          value={githubUsername}
+                          onChange={(e) => setGithubUsername(e.target.value)}
+                          onKeyDown={(e) => e.key === 'Enter' && handleLoginClick()}
+                          placeholder="Display username"
+                          className={inputClass}
+                          aria-label="Local offline username"
+                        />
+                        <button
+                          type="button"
+                          onClick={handleLoginClick}
+                          disabled={!githubUsername.trim()}
+                          className="px-3.5 py-2 rounded-lg bg-white/[0.06] hover:bg-white/[0.11] border border-white/[0.09] text-[12.5px] font-medium text-[#E5E7EB] disabled:opacity-35 flex-shrink-0"
+                        >
+                          Use Local
+                        </button>
+                      </div>
                     </div>
                   </div>
-                ))}
-              </div>
+                )}
+              </>
             )}
-          </SettingsSection>
 
-          <SettingsSection title="Data Management" icon={<ArrowDownTrayIcon className="w-5 h-5" />}>
-            <button
-              onClick={onExportMarkdown}
-              disabled={!currentProjectId || currentNodesCount === 0}
-              className="w-full flex items-center justify-center space-x-2 bg-indigo-600 hover:bg-indigo-700 text-white font-medium py-2 px-4 rounded-md shadow-sm text-sm transition-colors disabled:opacity-50"
-              title={!currentProjectId || currentNodesCount === 0 ? "Create some nodes in a project to export" : "Export plan as Markdown"}
-            >
-              <DocumentTextIcon className="w-4 h-4" /> 
-              <span>Export Plan as Markdown</span>
-            </button>
-            <p className="text-xs text-dark-text-secondary/70 text-center">
-                Import Plan Data - <span className="italic">Coming Soon</span>
-            </p>
-          </SettingsSection>
+            {/* AI & AUTOMATION TAB */}
+            {activeTab === 'automation' && (
+              <>
+                <div className="p-4 rounded-xl bg-[#161820] border border-white/[0.08] flex items-center justify-between gap-4">
+                  <div>
+                    <h4 className="text-[13px] font-semibold text-[#F3F4F6]">
+                      Require approval before applying AI actions
+                    </h4>
+                    <p className="text-[12px] text-[#9CA3B2] mt-0.5">
+                      Recommended. Hold generated nodes and subtasks for review before mutating your canvas.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={requireAiApproval}
+                    onClick={() => onToggleAiApproval(!requireAiApproval)}
+                    className={`relative w-10 h-5.5 rounded-full transition-colors flex-shrink-0 ${
+                      requireAiApproval ? 'bg-accent' : 'bg-white/[0.14]'
+                    }`}
+                  >
+                    <span
+                      className={`block w-4 h-4 rounded-full bg-white shadow transition-transform transform ${
+                        requireAiApproval ? 'translate-x-[21px]' : 'translate-x-[3px]'
+                      }`}
+                    />
+                  </button>
+                </div>
 
-          <SettingsSection title="Appearance" icon={<PaintBrushIcon className="w-5 h-5" />}>
-            <p className="text-sm text-dark-text-secondary">Theme (Dark/Light) - <span className="italic">Coming Soon</span></p>
-          </SettingsSection>
-          
-          <SettingsSection title="AI Configuration" icon={<AcademicCapIcon className="w-5 h-5" />}>
-            <p className="text-sm text-dark-text-secondary">API Key Management - <span className="italic">Handled by environment variable</span></p>
-            <p className="text-sm text-dark-text-secondary">Model Preferences - <span className="italic">Coming Soon</span></p>
-          </SettingsSection>
-        </div>
+                {requireAiApproval && pendingAiActions.length > 0 && (
+                  <div className="p-4 rounded-xl bg-amber-500/8 border border-amber-500/20 space-y-3">
+                    <div className="text-[11px] font-semibold uppercase tracking-wider text-amber-300">
+                      Pending AI Actions ({pendingAiActions.length})
+                    </div>
+                    {pendingAiActions.map((item) => (
+                      <div key={item.id} className="p-3 rounded-lg bg-[#12141B] border border-white/[0.08] space-y-2">
+                        <ul className="space-y-1 text-[12px] text-[#D5DAE5]">
+                          {item.actions.map((action, idx) => (
+                            <li key={idx}>
+                              {action.action === 'CREATE_NODE'
+                                ? `• Create node: ${action.title}`
+                                : `• Create ${action.subtasks.length} subtask(s) under "${action.parentNodeTitle}"`}
+                            </li>
+                          ))}
+                        </ul>
+                        <div className="flex items-center gap-2 pt-1">
+                          <button
+                            type="button"
+                            onClick={() => onApplyPendingAiAction(item.id)}
+                            className="px-3 py-1 rounded-md bg-[#F3F4F6] text-[#0B0C0F] text-[11.5px] font-semibold hover:bg-white"
+                          >
+                            Apply
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => onDismissPendingAiAction(item.id)}
+                            className="px-3 py-1 rounded-md bg-white/[0.06] text-[#9CA3B2] hover:text-white text-[11.5px]"
+                          >
+                            Dismiss
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
 
-        <div className="mt-8 text-center border-t border-dark-border pt-6">
-            <button
-                onClick={onClose}
-                className="bg-dark-accent hover:bg-dark-accent-hover text-white font-semibold py-2.5 px-8 rounded-lg shadow-md text-sm transition-colors duration-150 focus:outline-none focus:ring-2 focus:ring-dark-accent focus:ring-offset-2 focus:ring-offset-dark-surface"
-            >
-                Close
-            </button>
+                <div className="p-4 rounded-xl bg-[#161820] border border-white/[0.07] space-y-2.5">
+                  <div className="flex items-center justify-between">
+                    <h4 className="text-[12.5px] font-semibold text-[#F3F4F6]">Local Automation Log</h4>
+                    <span className="font-mono text-[10.5px] text-[#646C7E]">loopback only</span>
+                  </div>
+                  {recentOpenclawActions.length === 0 ? (
+                    <p className="text-[12px] text-[#646C7E]">
+                      No local automation events received yet. Optional scripts can push actions via <code className="font-mono text-[#9CA3B2]">/api/v1/openclaw/*</code> when <code className="font-mono text-[#9CA3B2]">OPENCLAW_TOKEN</code> is configured.
+                    </p>
+                  ) : (
+                    <div className="max-h-44 overflow-y-auto space-y-1.5">
+                      {recentOpenclawActions.map((entry, index) => (
+                        <div
+                          key={`${entry.timestamp}-${index}`}
+                          className="px-3 py-2 rounded-lg bg-[#12141B] border border-white/[0.06] flex items-center justify-between gap-3 text-[11.5px]"
+                        >
+                          <span className="font-mono text-[#93C5FD]">{entry.action}</span>
+                          <span className="text-[#9CA3B2] truncate flex-1">
+                            {entry.payload?.title || entry.payload?.parentNodeTitle || ''}
+                          </span>
+                          <span className="font-mono text-[#646C7E] flex-shrink-0">
+                            {new Date(entry.timestamp).toLocaleTimeString()}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </>
+            )}
+          </div>
         </div>
       </div>
     </div>

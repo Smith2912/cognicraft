@@ -1,12 +1,11 @@
-
 import React, { useEffect, useRef } from 'react';
-import { MousePointerClickIcon } from './icons';
+import { MousePointerClickIcon, ClipboardIcon, TrashIcon, PlusIcon } from './icons';
 
 interface ContextMenuProps {
   clientX: number;
   clientY: number;
   onClose: () => void;
-  onCreateNodeAtPosition?: () => void; // Will use stored SVG coords from App state
+  onCreateNodeAtPosition?: () => void;
   onDeleteEdge?: () => void;
   onCopyNodes?: () => void;
   onPasteNodes?: () => void;
@@ -43,93 +42,90 @@ const ContextMenu: React.FC<ContextMenuProps> = ({
     };
   }, [onClose]);
 
-  const handleCreateNode = () => {
-    if (onCreateNodeAtPosition) {
-      onCreateNodeAtPosition();
-    }
-    onClose();
-  };
+  const maxLeft = typeof window !== 'undefined' ? window.innerWidth - 220 : clientX;
+  const maxTop = typeof window !== 'undefined' ? window.innerHeight - 180 : clientY;
+  const left = Math.max(8, Math.min(clientX, maxLeft));
+  const top = Math.max(8, Math.min(clientY, maxTop));
 
-  const handleDeleteEdge = () => {
-    if (onDeleteEdge) {
-      onDeleteEdge();
-    }
-    onClose();
-  };
-
-  const handleCopyNodes = () => {
-    if (onCopyNodes) {
-      onCopyNodes();
-    }
-    onClose();
-  };
-
-  const handlePasteNodes = () => {
-    if (onPasteNodes) {
-      onPasteNodes();
-    }
-    onClose();
-  };
+  const itemClass =
+    'w-full px-2.5 py-1.5 rounded-lg hover:bg-white/[0.08] flex items-center justify-between gap-4 text-[12.5px] text-[#E5E7EB] transition-colors cursor-pointer';
 
   return (
     <div
       ref={menuRef}
-      className="fixed bg-dark-card border border-dark-border rounded-md shadow-xl py-1.5 z-50 text-sm text-dark-text-primary"
-      style={{
-        top: clientY,
-        left: clientX,
-      }}
+      className="fixed min-w-[205px] bg-[#151720]/96 backdrop-blur-md border border-white/[0.1] rounded-xl shadow-[0_18px_48px_rgba(0,0,0,0.68)] p-1.5 z-50 animate-fadeIn"
+      style={{ top, left }}
       role="menu"
       aria-orientation="vertical"
-      aria-labelledby="options-menu"
     >
-      <ul>
-        {onCreateNodeAtPosition && (
-          <li
-            onClick={handleCreateNode}
-            className="px-3 py-1.5 hover:bg-dark-accent hover:text-white flex items-center space-x-2 cursor-pointer"
-            role="menuitem"
-          >
-            <MousePointerClickIcon className="w-4 h-4" />
+      {onCreateNodeAtPosition && (
+        <button
+          type="button"
+          onClick={() => {
+            onCreateNodeAtPosition();
+            onClose();
+          }}
+          className={itemClass}
+          role="menuitem"
+        >
+          <span className="flex items-center gap-2">
+            <PlusIcon className="w-3.5 h-3.5 text-[#9CA3B2]" />
             <span>Create Node Here</span>
-          </li>
-        )}
-        {onCopyNodes && (
-          <li
-            onClick={handleCopyNodes}
-            className="px-3 py-1.5 hover:bg-dark-accent hover:text-white flex items-center space-x-2 cursor-pointer"
-            role="menuitem"
-          >
-            <span className="w-4 h-4 flex items-center justify-center">⧉</span>
-            <span>Copy Node(s)</span>
-          </li>
-        )}
-        {onPasteNodes && (
-          <li
-            onClick={handlePasteNodes}
-            className="px-3 py-1.5 hover:bg-dark-accent hover:text-white flex items-center space-x-2 cursor-pointer"
-            role="menuitem"
-          >
-            <span className="w-4 h-4 flex items-center justify-center">📋</span>
+          </span>
+          <span className="font-mono text-[10.5px] text-[#646C7E]">Dbl-click</span>
+        </button>
+      )}
+      {onCopyNodes && (
+        <button
+          type="button"
+          onClick={() => {
+            onCopyNodes();
+            onClose();
+          }}
+          className={itemClass}
+          role="menuitem"
+        >
+          <span className="flex items-center gap-2">
+            <ClipboardIcon className="w-3.5 h-3.5 text-[#9CA3B2]" />
+            <span>Copy Selection</span>
+          </span>
+          <span className="font-mono text-[10.5px] text-[#646C7E]">⌘C</span>
+        </button>
+      )}
+      {onPasteNodes && (
+        <button
+          type="button"
+          onClick={() => {
+            onPasteNodes();
+            onClose();
+          }}
+          className={itemClass}
+          role="menuitem"
+        >
+          <span className="flex items-center gap-2">
+            <MousePointerClickIcon className="w-3.5 h-3.5 text-[#9CA3B2]" />
             <span>Paste Node(s)</span>
-          </li>
-        )}
-        {onDeleteEdge && (
-          <li
-            onClick={handleDeleteEdge}
-            className="px-3 py-1.5 hover:bg-red-600 hover:text-white flex items-center space-x-2 cursor-pointer"
-            role="menuitem"
-          >
-            <span className="w-4 h-4 flex items-center justify-center">✕</span>
-            <span>Delete Edge</span>
-          </li>
-        )}
-        {/* Future actions can be added here */}
-        {/* <li className="px-3 py-1.5 hover:bg-dark-accent hover:text-white flex items-center space-x-2 cursor-pointer">
-          <PasteIcon className="w-4 h-4" /> 
-          <span>Paste Node</span>
-        </li> */}
-      </ul>
+          </span>
+          <span className="font-mono text-[10.5px] text-[#646C7E]">⌘V</span>
+        </button>
+      )}
+      {onDeleteEdge && (
+        <button
+          type="button"
+          onClick={() => {
+            onDeleteEdge();
+            onClose();
+          }}
+          className="w-full px-2.5 py-1.5 rounded-lg hover:bg-rose-500/15 flex items-center justify-between gap-4 text-[12.5px] text-rose-400 transition-colors cursor-pointer"
+          role="menuitem"
+        >
+          <span className="flex items-center gap-2">
+            <TrashIcon className="w-3.5 h-3.5" />
+            <span>Delete Connection</span>
+          </span>
+          <span className="font-mono text-[10.5px] text-rose-400/70">⌫</span>
+        </button>
+      )}
     </div>
   );
 };

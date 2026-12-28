@@ -79,6 +79,9 @@ const App: React.FC<AppProps> = ({ authState }) => {
   const [currentAiMessageId, setCurrentAiMessageId] = useState<string | null>(null);
 
   const [showGrid, setShowGrid] = useState<boolean>(true);
+  const [zoomPercent, setZoomPercent] = useState<number>(100);
+  const [rightPanelTab, setRightPanelTab] = useState<'inspector' | 'assistant'>('assistant');
+  const [isRightPanelOpen, setIsRightPanelOpen] = useState<boolean>(true);
   const canvasRef = useRef<NodePlannerCanvasHandle>(null);
   const streamAbortControllerRef = useRef<AbortController | null>(null);
   const aiProvider = useRef(getAiProvider()).current;
@@ -1475,9 +1478,17 @@ const App: React.FC<AppProps> = ({ authState }) => {
     canvasRef.current?.zoomOutCanvas();
   }, []);
 
+  const resetZoom = useCallback(() => {
+    canvasRef.current?.resetZoom();
+  }, []);
+
   const fitViewToNodes = useCallback(() => {
     canvasRef.current?.fitView(nodes);
   }, [nodes]);
+
+  const toggleRightPanel = useCallback(() => {
+    setIsRightPanelOpen(prev => !prev);
+  }, []);
   
   const toggleSettingsPanel = useCallback(() => {
     setIsSettingsPanelOpen(prev => !prev);
@@ -1662,7 +1673,7 @@ const App: React.FC<AppProps> = ({ authState }) => {
   
   const handleExportMarkdown = useCallback(() => {
     if (!currentProject || nodes.length === 0) {
-        alert("No project selected or no nodes to export.");
+        pushToast('warning', 'Nothing to export', 'Create at least one node before exporting a Markdown spec.');
         return;
     }
     const markdownContent = generatePlanMarkdown(currentProject, nodes, edges);
@@ -1676,7 +1687,21 @@ const App: React.FC<AppProps> = ({ authState }) => {
     link.click();
     document.body.removeChild(link);
     URL.revokeObjectURL(url);
-  }, [currentProject, nodes, edges]);
+    pushToast('success', 'Markdown spec exported', `${safeProjectName}.md downloaded.`);
+  }, [currentProject, nodes, edges, pushToast]);
+
+  const handleCopyMarkdown = useCallback(() => {
+    if (!currentProject || nodes.length === 0) {
+      pushToast('warning', 'Nothing to copy', 'Create at least one node before copying a Markdown spec.');
+      return;
+    }
+    const markdownContent = generatePlanMarkdown(currentProject, nodes, edges);
+    navigator.clipboard?.writeText(markdownContent).then(() => {
+      pushToast('success', 'Markdown spec copied', 'Ready to paste into T3 Code or any IDE.');
+    }).catch(() => {
+      pushToast('error', 'Copy failed', 'Clipboard permission was denied.');
+    });
+  }, [currentProject, nodes, edges, pushToast]);
 
   const handleAutoLayoutNodes = useCallback(() => {
     if (!currentProjectId || nodes.length < 1) return;
@@ -1734,10 +1759,17 @@ const App: React.FC<AppProps> = ({ authState }) => {
     handleCloseContextMenu();
   }, [contextMenuState, setEdgesInternal, setSelectedEdgeIdInternal, commitHistory, handleCloseContextMenu]);
 
+  // Automatically surface the Inspector tab when a node is selected
+  useEffect(() => {
+    if (primarySelectedNodeId) {
+      setRightPanelTab('inspector');
+    }
+  }, [primarySelectedNodeId]);
+
   const showOfflineBanner = !isOnline || !apiHealthy;
   const offlineMessage = !isOnline
-    ? 'You are offline. Local changes will be saved and synced later.'
-    : 'Backend is unreachable. Some features may be unavailable.';
+    ? 'Offline mode — changes are saved locally in your browser.'
+    : 'Backend unreachable — continuing locally until the API comes back.';
 
   const filteredNodes = useMemo(() => {
     const query = nodeSearchQuery.trim().toLowerCase();
@@ -1762,156 +1794,212 @@ const App: React.FC<AppProps> = ({ authState }) => {
   return (
     <>
       {showOfflineBanner && (
-        <div className="fixed top-0 left-0 right-0 z-40 bg-amber-900/80 text-amber-100 text-sm px-4 py-2 flex items-center justify-between border-b border-amber-500/40">
+        <div className="fixed top-0 left-0 right-0 z-40 h-9 bg-amber-950/90 backdrop-blur-md text-amber-200 text-[12px] px-4 flex items-center justify-between border-b border-amber-500/25">
           <span>{offlineMessage}</span>
           <button
+            type="button"
             onClick={checkApiHealth}
             disabled={isCheckingHealth}
-            className="text-xs px-3 py-1 rounded bg-amber-700/80 hover:bg-amber-600/80 disabled:opacity-60"
+            className="text-[11px] font-medium px-2.5 py-0.5 rounded-md bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/25 disabled:opacity-50"
           >
             {isCheckingHealth ? 'Checking…' : 'Retry'}
           </button>
         </div>
       )}
-      <div className={showOfflineBanner ? 'pt-10' : ''}>
-      <MainLayout
-      header={
-        <Header
-          onCreateNode={manuallyAddNode}
-          onClearCanvas={handleClearCanvas}
-          onSettingsClick={toggleSettingsPanel}
-          currentUser={currentUser}
-          currentProjectName={currentProjectName}
-          currentProjectRepoUrl={currentProject?.githubRepoUrl}
-          currentProjectTeamAvatars={currentProjectTeamAvatars}
-          nodeSearchQuery={nodeSearchQuery}
-          onNodeSearchChange={setNodeSearchQuery}
-        />
-      }
-      left={
-        <LeftControlsToolbar
-          onToggleGrid={toggleGrid}
-          onZoomIn={zoomIn}
-          onZoomOut={zoomOut}
-          onFitToScreen={fitViewToNodes}
-          onUndo={handleUndo}
-          onRedo={handleRedo}
-          canUndo={currentProjectId ? historyIndex > 0 : false}
-          canRedo={currentProjectId ? historyIndex < history.length - 1 && history.length > 0 : false}
-          onAutoLayoutNodes={handleAutoLayoutNodes}
-          nodesCount={nodes.length}
-        />
-      }
-      canvas={
-        <main className="flex-1 relative bg-dark-surface">
-          {currentProjectId ? (
-            <NodePlannerCanvas
-              ref={canvasRef}
-              nodes={filteredNodes}
-              edges={filteredEdges}
-              setNodes={setNodesFromCanvas}
-              setEdges={setEdgesFromCanvas}
-              selectedNodeIds={selectedNodeIds}
-              setSelectedNodeIds={setSelectedNodeIdsFromCanvas}
-              selectedEdgeId={selectedEdgeId}
-              setSelectedEdgeId={setSelectedEdgeIdFromCanvas}
-              connectingInfo={connectingInfo}
-              setConnectingInfo={setConnectingInfo}
-              showGrid={showGrid}
-              onInteractionEnd={handleInteractionEnd}
-              onCanvasDoubleClick={createNodeAtPosition}
-              onCanvasContextMenu={handleOpenContextMenu}
-              onEdgeContextMenu={handleOpenEdgeContextMenu}
+      <div className={showOfflineBanner ? 'pt-9' : ''}>
+        <MainLayout
+          header={
+            <Header
+              onCreateNode={manuallyAddNode}
+              onSettingsClick={toggleSettingsPanel}
+              onExportMarkdown={handleExportMarkdown}
+              currentUser={currentUser}
+              projects={projects}
+              currentProjectId={currentProjectId}
+              currentProjectName={currentProjectName}
+              currentProjectRepoUrl={currentProject?.githubRepoUrl}
+              currentProjectTeamAvatars={currentProjectTeamAvatars}
+              onSwitchProject={handleSwitchProject}
+              nodeSearchQuery={nodeSearchQuery}
+              onNodeSearchChange={setNodeSearchQuery}
+              nodesCount={nodes.length}
+              filteredNodesCount={filteredNodes.length}
+              isRightPanelOpen={isRightPanelOpen}
+              onToggleRightPanel={toggleRightPanel}
             />
-          ) : (
-            <div className="w-full h-full flex items-center justify-center text-dark-text-secondary">
-                Create or select a project from Settings to begin.
-            </div>
-          )}
-        </main>
-      }
-      right={
-        <div className="w-80 h-full flex flex-col border-l border-dark-border bg-dark-bg">
-            <div className={`
-                ${selectedNodeDetails ? 'h-2/5' : 'h-full'} 
-                flex flex-col overflow-hidden 
-            `}>
-                <ChatPanel 
-                    messages={chatMessages}
-                    onSendMessage={currentProjectId ? handleSendChatMessage : async () => {
-                        console.warn("[ChatPanel] SendMessage called but no current project ID. This should be blocked by UI.");
-                         setChatMessages(prev => [...prev, {
-                            id: generateId('error-system'), sender: 'ai',
-                            text: "Cannot send message: No active project selected.",
-                            timestamp: Date.now(), isError: true
-                        }]);
-                    }}
-                    isAiTyping={isAiTyping || (!!currentAiMessageId)}
-                    onResetChat={currentProjectId ? handleResetChat : () => {}}
-                    disabled={!currentProjectId}
-                />
-            </div>
-            {currentProjectId && selectedNodeDetails && (
-                <div className="h-3/5 flex flex-col overflow-hidden border-t border-dark-border">
-                    <NodeEditorSidebar
-                        node={selectedNodeDetails} 
-                        onUpdateNode={handleUpdateNode}
-                        onDeleteNode={handleDeleteNode}
-                        onAddSubtaskNode={(parentId, title) => handleAddSubtaskNode(parentId, title, currentProjectId, `Subtask of selected parent.`)} 
-                        onAddSubtaskNodes={(parentId, titles) => handleAddSubtaskNodes(parentId, titles, `Subtask of selected parent.`)}
-                        currentProjectGitHubRepoUrl={currentProject?.githubRepoUrl} 
-                    />
+          }
+          canvas={
+            <main className="flex-1 relative bg-[#0B0C0F] min-w-0 overflow-hidden">
+              {currentProjectId ? (
+                <>
+                  <NodePlannerCanvas
+                    ref={canvasRef}
+                    nodes={filteredNodes}
+                    edges={filteredEdges}
+                    setNodes={setNodesFromCanvas}
+                    setEdges={setEdgesFromCanvas}
+                    selectedNodeIds={selectedNodeIds}
+                    setSelectedNodeIds={setSelectedNodeIdsFromCanvas}
+                    selectedEdgeId={selectedEdgeId}
+                    setSelectedEdgeId={setSelectedEdgeIdFromCanvas}
+                    connectingInfo={connectingInfo}
+                    setConnectingInfo={setConnectingInfo}
+                    showGrid={showGrid}
+                    onInteractionEnd={handleInteractionEnd}
+                    onCanvasDoubleClick={createNodeAtPosition}
+                    onCanvasContextMenu={handleOpenContextMenu}
+                    onEdgeContextMenu={handleOpenEdgeContextMenu}
+                    onZoomChange={setZoomPercent}
+                  />
+                  <LeftControlsToolbar
+                    showGrid={showGrid}
+                    zoomPercent={zoomPercent}
+                    onToggleGrid={toggleGrid}
+                    onZoomIn={zoomIn}
+                    onZoomOut={zoomOut}
+                    onResetZoom={resetZoom}
+                    onFitToScreen={fitViewToNodes}
+                    onUndo={handleUndo}
+                    onRedo={handleRedo}
+                    canUndo={currentProjectId ? historyIndex > 0 : false}
+                    canRedo={currentProjectId ? historyIndex < history.length - 1 && history.length > 0 : false}
+                    onAutoLayoutNodes={handleAutoLayoutNodes}
+                    onClearCanvas={handleClearCanvas}
+                    nodesCount={nodes.length}
+                    edgesCount={edges.length}
+                  />
+                </>
+              ) : (
+                <div className="w-full h-full flex items-center justify-center text-[13px] text-[#646C7E]">
+                  Create or select a project from Settings to begin.
                 </div>
-            )}
-             {!currentProjectId && !selectedNodeDetails && (
-                 <div className="h-3/5 flex flex-col items-center justify-center text-dark-text-secondary p-4 border-t border-dark-border">
-                    <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={1.5} stroke="currentColor" className="w-12 h-12 opacity-30 mb-3">
-                        <path strokeLinecap="round" strokeLinejoin="round" d="M19.5 14.25v-2.625a3.375 3.375 0 00-3.375-3.375h-1.5A1.125 1.125 0 0113.5 7.125v-1.5a3.375 3.375 0 00-3.375-3.375H8.25m0 12.75h7.5m-7.5 3H12M10.5 2.25H5.625c-.621 0-1.125.504-1.125 1.125v17.25c0 .621.504 1.125 1.125 1.125h12.75c.621 0 1.125-.504 1.125-1.125V11.25a9 9 0 00-9-9z" />
-                    </svg>
-                    Select a project to view details.
-                 </div>
-             )}
-        </div>
-      }
-      settings={
-        <SettingsPanel 
-          isOpen={isSettingsPanelOpen} 
-          onClose={toggleSettingsPanel}
-          currentUser={currentUser}
-          isBackendAuthenticated={isAuthenticated}
-          onGitHubOAuthLogin={handleGitHubOAuthLogin}
-          onLogin={handleLogin}
-          onLogout={handleLogout}
-          projects={projects}
-          currentProjectId={currentProjectId}
-          onCreateProject={handleCreateProject}
-          onSwitchProject={handleSwitchProject}
-          onDeleteProject={handleDeleteProject}
-          onUpdateProjectDetails={handleUpdateProjectDetails}
-          onExportMarkdown={handleExportMarkdown}
-          currentNodesCount={nodes.length}
-          recentOpenclawActions={recentOpenclawActions}
-          requireAiApproval={requireAiApproval}
-          onToggleAiApproval={setRequireAiApproval}
-          pendingAiActions={pendingAiActions}
-          onApplyPendingAiAction={applyPendingAiActions}
-          onDismissPendingAiAction={dismissPendingAiActions}
+              )}
+            </main>
+          }
+          right={
+            isRightPanelOpen ? (
+              <aside className="w-[352px] h-full flex flex-col border-l border-white/[0.07] bg-[#101116] flex-shrink-0 min-h-0">
+                {/* Segmented Tab Switcher */}
+                <div className="px-3 pt-2.5 pb-2 border-b border-white/[0.06] flex-shrink-0">
+                  <div className="grid grid-cols-2 gap-1 p-1 rounded-lg bg-[#0B0C0F] border border-white/[0.06]">
+                    <button
+                      type="button"
+                      onClick={() => setRightPanelTab('assistant')}
+                      className={`px-3 py-1.5 rounded-md text-[12px] font-medium transition-colors flex items-center justify-center gap-1.5 ${
+                        rightPanelTab === 'assistant'
+                          ? 'bg-[#1A1D27] text-[#F3F4F6] shadow-sm border border-white/[0.07]'
+                          : 'text-[#7E8799] hover:text-[#D5DAE5] border border-transparent'
+                      }`}
+                    >
+                      <span>Assistant</span>
+                      {requireAiApproval && pendingAiActions.length > 0 && (
+                        <span className="w-1.5 h-1.5 rounded-full bg-amber-400" />
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setRightPanelTab('inspector')}
+                      className={`px-3 py-1.5 rounded-md text-[12px] font-medium transition-colors flex items-center justify-center gap-1.5 ${
+                        rightPanelTab === 'inspector'
+                          ? 'bg-[#1A1D27] text-[#F3F4F6] shadow-sm border border-white/[0.07]'
+                          : 'text-[#7E8799] hover:text-[#D5DAE5] border border-transparent'
+                      }`}
+                    >
+                      <span>Inspector</span>
+                      {selectedNodeDetails && (
+                        <span className="w-1.5 h-1.5 rounded-full bg-accent" />
+                      )}
+                    </button>
+                  </div>
+                </div>
+
+                <div className="flex-1 min-h-0 overflow-hidden">
+                  {rightPanelTab === 'assistant' ? (
+                    <ChatPanel
+                      messages={chatMessages}
+                      onSendMessage={
+                        currentProjectId
+                          ? handleSendChatMessage
+                          : async () => {
+                              setChatMessages(prev => [
+                                ...prev,
+                                {
+                                  id: generateId('error-system'),
+                                  sender: 'ai',
+                                  text: 'Cannot send message: No active project selected.',
+                                  timestamp: Date.now(),
+                                  isError: true,
+                                },
+                              ]);
+                            }
+                      }
+                      isAiTyping={isAiTyping || !!currentAiMessageId}
+                      onResetChat={currentProjectId ? handleResetChat : () => {}}
+                      disabled={!currentProjectId}
+                      requireAiApproval={requireAiApproval}
+                      pendingAiActions={pendingAiActions}
+                      onApplyPendingAiAction={applyPendingAiActions}
+                      onDismissPendingAiAction={dismissPendingAiActions}
+                    />
+                  ) : (
+                    <NodeEditorSidebar
+                      node={selectedNodeDetails ?? null}
+                      onUpdateNode={handleUpdateNode}
+                      onDeleteNode={handleDeleteNode}
+                      onAddSubtaskNode={(parentId, title) =>
+                        currentProjectId && handleAddSubtaskNode(parentId, title, currentProjectId, `Subtask of selected parent.`)
+                      }
+                      onAddSubtaskNodes={(parentId, titles) =>
+                        handleAddSubtaskNodes(parentId, titles, `Subtask of selected parent.`)
+                      }
+                      currentProjectGitHubRepoUrl={currentProject?.githubRepoUrl}
+                    />
+                  )}
+                </div>
+              </aside>
+            ) : null
+          }
+          settings={
+            <SettingsPanel
+              isOpen={isSettingsPanelOpen}
+              onClose={toggleSettingsPanel}
+              currentUser={currentUser}
+              isBackendAuthenticated={isAuthenticated}
+              onGitHubOAuthLogin={handleGitHubOAuthLogin}
+              onLogin={handleLogin}
+              onLogout={handleLogout}
+              projects={projects}
+              currentProjectId={currentProjectId}
+              onCreateProject={handleCreateProject}
+              onSwitchProject={handleSwitchProject}
+              onDeleteProject={handleDeleteProject}
+              onUpdateProjectDetails={handleUpdateProjectDetails}
+              onExportMarkdown={handleExportMarkdown}
+              onCopyMarkdown={handleCopyMarkdown}
+              currentNodesCount={nodes.length}
+              currentEdgesCount={edges.length}
+              recentOpenclawActions={recentOpenclawActions}
+              requireAiApproval={requireAiApproval}
+              onToggleAiApproval={setRequireAiApproval}
+              pendingAiActions={pendingAiActions}
+              onApplyPendingAiAction={applyPendingAiActions}
+              onDismissPendingAiAction={dismissPendingAiActions}
+            />
+          }
+          contextMenu={
+            contextMenuState && currentProjectId ? (
+              <ContextMenu
+                clientX={contextMenuState.clientX}
+                clientY={contextMenuState.clientY}
+                onClose={handleCloseContextMenu}
+                onCreateNodeAtPosition={contextMenuState.kind === 'canvas' ? handleContextMenuCreateNode : undefined}
+                onCopyNodes={contextMenuState.kind === 'canvas' && selectedNodeIds.length > 0 ? copySelectedNodes : undefined}
+                onPasteNodes={contextMenuState.kind === 'canvas' && copiedNodes?.length ? pasteCopiedNodes : undefined}
+                onDeleteEdge={contextMenuState.kind === 'edge' ? handleContextMenuDeleteEdge : undefined}
+              />
+            ) : null
+          }
         />
-      }
-      contextMenu={
-        contextMenuState && currentProjectId ? (
-          <ContextMenu
-            clientX={contextMenuState.clientX}
-            clientY={contextMenuState.clientY}
-            onClose={handleCloseContextMenu}
-            onCreateNodeAtPosition={contextMenuState.kind === 'canvas' ? handleContextMenuCreateNode : undefined}
-            onCopyNodes={contextMenuState.kind === 'canvas' && selectedNodeIds.length > 0 ? copySelectedNodes : undefined}
-            onPasteNodes={contextMenuState.kind === 'canvas' && copiedNodes?.length ? pasteCopiedNodes : undefined}
-            onDeleteEdge={contextMenuState.kind === 'edge' ? handleContextMenuDeleteEdge : undefined}
-          />
-        ) : null
-      }
-    />
       </div>
       <Toast toasts={toasts} onDismiss={dismissToast} />
     </>

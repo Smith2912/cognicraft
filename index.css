@@ -1,23 +1,48 @@
 @import "tailwindcss";
 
 @theme {
-  --color-dark-bg: #1F1C2D;
-  --color-dark-surface: #2A263E;
-  --color-dark-card: #3B3753;
-  --color-dark-border: #4A4566;
-  --color-dark-text-primary: #E0DFFD;
-  --color-dark-text-secondary: #A09ECB;
-  --color-dark-accent: #7B61FF;
-  --color-dark-accent-hover: #937FFF;
+  /* Obsidian Studio Palette */
+  --color-studio-canvas: #0B0C0F;
+  --color-studio-base: #101116;
+  --color-studio-elevated: #161820;
+  --color-studio-subtle: #1C1F28;
+  --color-studio-hover: #242834;
+  --color-studio-border: #232734;
+  --color-studio-border-strong: #343A4C;
+  --color-studio-text: #F3F4F6;
+  --color-studio-text-secondary: #9CA3B2;
+  --color-studio-text-muted: #646C7E;
+  --color-accent: #3B82F6;
+  --color-accent-hover: #60A5FA;
+
+  /* Legacy aliases mapped to Obsidian Studio */
+  --color-dark-bg: #101116;
+  --color-dark-surface: #0B0C0F;
+  --color-dark-card: #161820;
+  --color-dark-border: #232734;
+  --color-dark-text-primary: #F3F4F6;
+  --color-dark-text-secondary: #9CA3B2;
+  --color-dark-accent: #3B82F6;
+  --color-dark-accent-hover: #60A5FA;
+
+  /* Typography */
+  --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
 }
 
-/* App base styles */
-body {
+html,
+body,
+#root {
+  height: 100%;
   margin: 0;
-  font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Roboto', 'Oxygen', 'Ubuntu', 'Cantarell', 'Fira Sans', 'Droid Sans', 'Helvetica Neue', sans-serif;
+}
+
+body {
+  font-family: var(--font-sans);
+  font-feature-settings: "cv02", "cv03", "cv04", "cv11";
   overscroll-behavior: none;
-  background-color: #1F1C2D;
-  color: #E0DFFD;
+  background-color: #0B0C0F;
+  color: #F3F4F6;
 }
 
 .grab { cursor: grab !important; }
@@ -26,26 +51,42 @@ body {
 svg text::selection { background: none; }
 svg text::-moz-selection { background: none; }
 
+.line-clamp-2 {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
 ::-webkit-scrollbar {
-  width: 8px;
-  height: 8px;
+  width: 6px;
+  height: 6px;
 }
 ::-webkit-scrollbar-track {
-  background: #2A263E;
+  background: transparent;
 }
 ::-webkit-scrollbar-thumb {
-  background: #4A4566;
-  border-radius: 4px;
+  background: #2A2F3D;
+  border-radius: 9999px;
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: #7B61FF;
+  background: #3E4559;
 }
 
 @keyframes fadeInScaleUp {
-  0% { opacity: 0; transform: scale(0.95); }
-  100% { opacity: 1; transform: scale(1); }
+  0% { opacity: 0; transform: scale(0.97) translateY(4px); }
+  100% { opacity: 1; transform: scale(1) translateY(0); }
 }
 
 .animate-fadeInScaleUp {
-  animation: fadeInScaleUp 0.3s forwards cubic-bezier(0.165, 0.84, 0.44, 1);
+  animation: fadeInScaleUp 0.18s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+@keyframes fadeIn {
+  0% { opacity: 0; transform: translateY(3px); }
+  100% { opacity: 1; transform: translateY(0); }
+}
+
+.animate-fadeIn {
+  animation: fadeIn 0.16s ease-out forwards;
 }

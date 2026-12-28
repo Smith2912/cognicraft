@@ -1,7 +1,7 @@
 import React from 'react';
 import { NodeData, NodeStatus } from '../types';
-import { NODE_WIDTH, NODE_HEIGHT, NODE_STATUS_CONFIG, RESIZE_HANDLE_SIZE } from '../constants';
-import { CheckCircleIcon, ICON_MAP, LinkIcon } from './icons';
+import { NODE_WIDTH, NODE_HEIGHT, NODE_STATUS_CONFIG, RESIZE_HANDLE_SIZE, COLORS } from '../constants';
+import { ICON_MAP, LinkIcon } from './icons';
 import { isValidGitHubIssueUrl as checkValidGitHubIssueUrl } from '../services/urlUtils';
 
 interface NodeItemProps {
@@ -14,27 +14,29 @@ interface NodeItemProps {
   onNodeResizeStart: (e: React.MouseEvent<SVGRectElement>, nodeId: string) => void;
 }
 
-const NodeItem: React.FC<NodeItemProps> = ({ node, isSelected, isConnecting, onNodeMouseDown, onNodeClick, onConnectStart, onNodeResizeStart }) => {
+const getSpecCategory = (title: string): string | null => {
+  const lower = title.toLowerCase();
+  if (lower.includes('technology stack') || lower.includes('tech stack')) return 'STACK';
+  if (lower.startsWith('data model:') || lower.startsWith('schema:')) return 'SCHEMA';
+  if (lower.startsWith('api:')) return 'API';
+  if (lower.includes('authentication') || lower.includes('authorization') || lower.includes('auth strategy')) return 'AUTH';
+  if (lower.includes('considerations') || lower.includes('future work')) return 'NOTES';
+  return null;
+};
+
+const NodeItem: React.FC<NodeItemProps> = ({
+  node,
+  isSelected,
+  isConnecting,
+  onNodeMouseDown,
+  onNodeClick,
+  onConnectStart,
+  onNodeResizeStart,
+}) => {
   const width = node.width || NODE_WIDTH;
   const height = node.height || NODE_HEIGHT;
   const statusConfig = NODE_STATUS_CONFIG[node.status] || NODE_STATUS_CONFIG[NodeStatus.ToDo];
-
-  const AVERAGE_TAG_WIDTH_PX = 70;
-  const MIN_TAGS_TO_SHOW = 1;
-  const ABSOLUTE_MAX_TAGS = 5;
-  
-  const internalPaddingAndGaps = 24 + 8;
-  const availableWidthForTags = width - internalPaddingAndGaps;
-  
-  let maxTagsToShow = Math.floor(availableWidthForTags / AVERAGE_TAG_WIDTH_PX);
-  maxTagsToShow = Math.max(MIN_TAGS_TO_SHOW, Math.min(maxTagsToShow, ABSOLUTE_MAX_TAGS));
-  if (!node.tags || node.tags.length === 0) {
-    maxTagsToShow = 0;
-  }
-
-  const displayDescription = node.description.length > (maxTagsToShow > 0 ? 40 : 50)
-    ? node.description.substring(0, (maxTagsToShow > 0 ? 37 : 47)) + "..."
-    : node.description;
+  const specCategory = getSpecCategory(node.title);
 
   const handleConnectMouseDown = (e: React.MouseEvent, position: 'top' | 'bottom' | 'left' | 'right') => {
     e.preventDefault();
@@ -49,8 +51,10 @@ const NodeItem: React.FC<NodeItemProps> = ({ node, isSelected, isConnecting, onN
   };
 
   const SelectedIcon = ICON_MAP[node.iconId || 'default'] || ICON_MAP.default;
-  const tagsToDisplay = node.tags?.slice(0, maxTagsToShow) || [];
-  const hasMoreTags = (node.tags?.length || 0) > maxTagsToShow && maxTagsToShow > 0;
+  const tags = Array.isArray(node.tags) ? node.tags : [];
+  const maxTagsToShow = width >= 250 ? 2 : 1;
+  const tagsToDisplay = tags.slice(0, maxTagsToShow);
+  const extraTagsCount = Math.max(0, tags.length - maxTagsToShow);
   const isValidGitHubIssueUrl = checkValidGitHubIssueUrl(node.githubIssueUrl);
 
   return (
@@ -58,99 +62,144 @@ const NodeItem: React.FC<NodeItemProps> = ({ node, isSelected, isConnecting, onN
       transform={`translate(${node.x}, ${node.y})`}
       onMouseDown={(e) => onNodeMouseDown(e, node.id)}
       onClick={(e) => onNodeClick(e, node.id)}
-      className={`grab ${isConnecting ? 'cursor-crosshair' : ''} transition-all duration-100 ease-in-out`}
+      className={`grab ${isConnecting ? 'cursor-crosshair' : ''}`}
       aria-label={`Node: ${node.title}, Status: ${node.status}${isSelected ? ', Selected' : ''}`}
     >
+      {/* Card shell */}
       <rect
         width={width}
         height={height}
-        rx={8}
-        ry={8}
-        className={`fill-dark-surface ${isSelected ? 'stroke-dark-accent' : 'stroke-dark-border'}`}
+        rx={12}
+        ry={12}
+        fill={COLORS.nodeBg}
+        stroke={isSelected ? COLORS.darkAccent : COLORS.nodeBorder}
+        strokeWidth={isSelected ? 1.75 : 1}
         style={{
-          strokeWidth: isSelected ? 2 : 1.5,
-          filter: 'drop-shadow(0 2px 3px rgba(0,0,0,0.2)) drop-shadow(0 1px 1px rgba(0,0,0,0.1))'
+          filter: isSelected
+            ? 'drop-shadow(0 0 0 rgba(0,0,0,0)) drop-shadow(0 0 12px rgba(59,130,246,0.28)) drop-shadow(0 12px 28px rgba(0,0,0,0.55))'
+            : 'drop-shadow(0 8px 20px rgba(0,0,0,0.42))',
         }}
       />
+
+      {/* Subtle vertical status accent bar */}
+      <rect
+        x={1}
+        y={14}
+        width={3}
+        height={Math.max(24, height - 28)}
+        rx={1.5}
+        fill={statusConfig.accentBar}
+        opacity={isSelected ? 0.95 : 0.7}
+        className="pointer-events-none"
+      />
+
       <foreignObject x="0" y="0" width={width} height={height} style={{ pointerEvents: isConnecting ? 'none' : 'auto' }}>
         <div
-            className="p-3 flex flex-col justify-between h-full overflow-hidden text-dark-text-primary relative" // Added relative for absolute positioning of link icon
-            style={{ pointerEvents: isConnecting ? 'none' : 'auto' }}
+          className="h-full px-3.5 py-2 flex flex-col justify-between overflow-hidden select-none"
+          style={{ pointerEvents: isConnecting ? 'none' : 'auto' }}
         >
-          {/* GitHub Issue Link Icon */}
-          {isValidGitHubIssueUrl && (
-            <a 
-              href={node.githubIssueUrl} 
-              target="_blank" 
-              rel="noopener noreferrer"
-              className="absolute top-2 right-2 text-dark-text-secondary hover:text-dark-accent z-10"
-              onClick={(e) => e.stopPropagation()} // Prevent node click when clicking link
-              title="View GitHub Issue"
-              aria-label="View GitHub Issue"
-            >
-              <LinkIcon className="w-4 h-4" />
-            </a>
-          )}
-
-          {/* Top section: Icon, Title, Description */}
-          <div className="flex-shrink-0">
-            <div className="flex items-start space-x-2.5 mb-1">
-              <SelectedIcon className="w-5 h-5 mt-0.5 text-dark-text-secondary flex-shrink-0" />
-              <div className="flex-grow overflow-hidden mr-4"> {/* Added mr-4 if link icon is present */}
-                <div className="font-semibold text-sm text-dark-text-primary truncate" title={node.title}>
-                  {node.title}
+          {/* Header block: compact eyebrow row + full-width title & description */}
+          <div className="min-w-0">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 min-w-0">
+                <div className="w-5 h-5 rounded-md bg-white/[0.05] border border-white/[0.08] flex items-center justify-center flex-shrink-0 text-[#B4BCCB]">
+                  <SelectedIcon className="w-3 h-3" />
                 </div>
-                <div className="text-xs mt-0.5 text-dark-text-secondary truncate" title={node.description}>
-                  {displayDescription || "No description"}
-                </div>
+                {specCategory && (
+                  <span className="font-mono text-[9px] font-medium tracking-wider uppercase px-1.5 py-[1px] rounded bg-white/[0.05] border border-white/[0.08] text-[#8E98AC] flex-shrink-0">
+                    {specCategory}
+                  </span>
+                )}
               </div>
-            </div>
-          </div>
-
-          {/* Tags section */}
-          {node.tags && node.tags.length > 0 && maxTagsToShow > 0 && (
-            <div 
-                className="my-1 flex flex-wrap gap-1 overflow-hidden items-center flex-shrink-0" 
-                title={node.tags.join(', ')}
-            >
-              {tagsToDisplay.map(tag => (
-                <span key={tag} className="text-xs bg-dark-card text-dark-text-secondary px-1.5 py-0.5 rounded-sm">
-                  {tag}
-                </span>
-              ))}
-              {hasMoreTags && (
-                <span className="text-xs text-dark-text-secondary ml-0.5">...</span>
+              {isValidGitHubIssueUrl && (
+                <a
+                  href={node.githubIssueUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="w-5 h-5 rounded-md flex items-center justify-center text-[#7E8799] hover:text-[#F3F4F6] hover:bg-white/[0.08] transition-colors flex-shrink-0"
+                  onClick={(e) => e.stopPropagation()}
+                  title="View linked GitHub Issue"
+                  aria-label="View GitHub Issue"
+                >
+                  <LinkIcon className="w-3 h-3" />
+                </a>
               )}
             </div>
-          )}
-          
-          {/* Bottom section: Status, Updated recently */}
-          <div className="mt-auto flex items-center justify-between text-xs flex-shrink-0">
-            <div className={`flex items-center ${statusConfig.color}`}>
-              {node.status === NodeStatus.Done && <CheckCircleIcon className="w-3.5 h-3.5 mr-1" />}
-              <span className="font-medium">{node.status}</span>
+
+            <div
+              className="mt-1 text-[12.5px] font-semibold leading-[1.25] text-[#F3F4F6] truncate"
+              title={node.title}
+            >
+              {node.title}
             </div>
-            <span className="text-dark-text-secondary">Updated recently</span>
+            <p
+              className="mt-0.5 text-[11px] leading-[1.35] text-[#8E96A8] line-clamp-2"
+              title={node.description}
+            >
+              {node.description || 'No description'}
+            </p>
+          </div>
+
+          {/* Footer row: semantic status micro-pill + compact monospace tags */}
+          <div className="flex items-center justify-between gap-2 pt-1.5 border-t border-white/[0.05] min-w-0">
+            <span
+              className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[10.5px] font-medium flex-shrink-0"
+              style={{
+                color: statusConfig.textColor,
+                backgroundColor: statusConfig.bgColor,
+                border: `1px solid ${statusConfig.borderColor}`,
+              }}
+            >
+              <span
+                className="w-1.5 h-1.5 rounded-full flex-shrink-0"
+                style={{ backgroundColor: statusConfig.dotColor }}
+              />
+              {node.status}
+            </span>
+
+            {tagsToDisplay.length > 0 && (
+              <div className="flex items-center gap-1 min-w-0 overflow-hidden" title={tags.join(', ')}>
+                {tagsToDisplay.map((tag) => (
+                  <span
+                    key={tag}
+                    className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-white/[0.04] border border-white/[0.06] text-[#9EA7B8] truncate max-w-[78px]"
+                  >
+                    {tag}
+                  </span>
+                ))}
+                {extraTagsCount > 0 && (
+                  <span className="font-mono text-[10px] text-[#6E778B] flex-shrink-0">
+                    +{extraTagsCount}
+                  </span>
+                )}
+              </div>
+            )}
           </div>
         </div>
       </foreignObject>
 
+      {/* Connection handles */}
       {(isSelected || isConnecting) && (
         <>
-          <circle cx={width / 2} cy={0} r={5} className="fill-dark-border hover:fill-dark-accent stroke-dark-surface stroke-1 cursor-pointer opacity-80 hover:opacity-100" onMouseDown={(e) => handleConnectMouseDown(e, 'top')} />
-          <circle cx={width / 2} cy={height} r={5} className="fill-dark-border hover:fill-dark-accent stroke-dark-surface stroke-1 cursor-pointer opacity-80 hover:opacity-100" onMouseDown={(e) => handleConnectMouseDown(e, 'bottom')} />
-          <circle cx={0} cy={height / 2} r={5} className="fill-dark-border hover:fill-dark-accent stroke-dark-surface stroke-1 cursor-pointer opacity-80 hover:opacity-100" onMouseDown={(e) => handleConnectMouseDown(e, 'left')} />
-          <circle cx={width} cy={height / 2} r={5} className="fill-dark-border hover:fill-dark-accent stroke-dark-surface stroke-1 cursor-pointer opacity-80 hover:opacity-100" onMouseDown={(e) => handleConnectMouseDown(e, 'right')} />
+          <circle cx={width / 2} cy={0} r={5.5} fill={COLORS.nodeBg} stroke={COLORS.darkAccent} strokeWidth={2} className="cursor-pointer hover:fill-[#3B82F6]" onMouseDown={(e) => handleConnectMouseDown(e, 'top')} />
+          <circle cx={width / 2} cy={height} r={5.5} fill={COLORS.nodeBg} stroke={COLORS.darkAccent} strokeWidth={2} className="cursor-pointer hover:fill-[#3B82F6]" onMouseDown={(e) => handleConnectMouseDown(e, 'bottom')} />
+          <circle cx={0} cy={height / 2} r={5.5} fill={COLORS.nodeBg} stroke={COLORS.darkAccent} strokeWidth={2} className="cursor-pointer hover:fill-[#3B82F6]" onMouseDown={(e) => handleConnectMouseDown(e, 'left')} />
+          <circle cx={width} cy={height / 2} r={5.5} fill={COLORS.nodeBg} stroke={COLORS.darkAccent} strokeWidth={2} className="cursor-pointer hover:fill-[#3B82F6]" onMouseDown={(e) => handleConnectMouseDown(e, 'right')} />
         </>
       )}
 
+      {/* Resize corner handle */}
       {isSelected && (
         <rect
           x={width - RESIZE_HANDLE_SIZE / 2}
           y={height - RESIZE_HANDLE_SIZE / 2}
           width={RESIZE_HANDLE_SIZE}
           height={RESIZE_HANDLE_SIZE}
-          className="fill-dark-accent hover:fill-dark-accent-hover stroke-dark-surface stroke-1 cursor-nwse-resize opacity-80 hover:opacity-100"
+          rx={2.5}
+          fill={COLORS.darkAccent}
+          stroke={COLORS.nodeBg}
+          strokeWidth={1.5}
+          className="cursor-nwse-resize hover:opacity-100 opacity-90"
           onMouseDown={handleResizeMouseDown}
         />
       )}

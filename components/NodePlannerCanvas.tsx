@@ -15,6 +15,7 @@ import EdgeItem from './EdgeItem';
 export interface NodePlannerCanvasHandle {
   zoomInCanvas: () => void;
   zoomOutCanvas: () => void;
+  resetZoom: () => void;
   fitView: (nodesToFit?: NodeData[]) => void;
 }
 
@@ -32,8 +33,9 @@ interface NodePlannerCanvasProps {
   showGrid: boolean;
   onInteractionEnd: () => void;
   onCanvasDoubleClick: (position: Point) => void;
-  onCanvasContextMenu: (clientX: number, clientY: number, svgX: number, svgY: number) => void; // New prop
+  onCanvasContextMenu: (clientX: number, clientY: number, svgX: number, svgY: number) => void;
   onEdgeContextMenu?: (clientX: number, clientY: number, edgeId: string) => void;
+  onZoomChange?: (zoomPercent: number) => void;
 }
 
 const generateEdgeId = (): string => generateUuid();
@@ -54,6 +56,7 @@ const NodePlannerCanvas = forwardRef<NodePlannerCanvasHandle, NodePlannerCanvasP
   onCanvasDoubleClick,
   onCanvasContextMenu,
   onEdgeContextMenu,
+  onZoomChange,
 }, ref) => {
   const svgRef = useRef<SVGSVGElement>(null);
   const [viewBox, setViewBox] = useState<[number, number, number, number]>([
@@ -112,9 +115,30 @@ const NodePlannerCanvas = forwardRef<NodePlannerCanvasHandle, NodePlannerCanvasP
   }, []);
 
 
+  useEffect(() => {
+    if (!onZoomChange) return;
+    const baseWidth = svgRef.current?.clientWidth || INITIAL_VIEWBOX_WIDTH;
+    const zoomPercent = Math.round((baseWidth / viewBox[2]) * 100);
+    onZoomChange(zoomPercent);
+  }, [viewBox, onZoomChange]);
+
   useImperativeHandle(ref, () => ({
     zoomInCanvas: () => applyZoom(1.2),
     zoomOutCanvas: () => applyZoom(1 / 1.2),
+    resetZoom: () => {
+      setViewBox(current => {
+        const baseWidth = svgRef.current?.clientWidth || INITIAL_VIEWBOX_WIDTH;
+        const baseHeight = svgRef.current?.clientHeight || INITIAL_VIEWBOX_HEIGHT;
+        const centerX = current[0] + current[2] / 2;
+        const centerY = current[1] + current[3] / 2;
+        return [
+          centerX - baseWidth / 2,
+          centerY - baseHeight / 2,
+          baseWidth,
+          baseHeight,
+        ];
+      });
+    },
     fitView: (nodesToFit: NodeData[] = nodes) => {
         if (nodesToFit.length === 0) {
             setViewBox([
@@ -705,21 +729,37 @@ const NodePlannerCanvas = forwardRef<NodePlannerCanvasHandle, NodePlannerCanvasP
     >
       <defs>
         <marker
-            id="arrowhead"
-            viewBox="0 0 12 8"
-            refX="11"
-            refY="4"
-            markerUnits="userSpaceOnUse"
-            markerWidth="12"
-            markerHeight="8"
-            orient="auto-start-reverse"
+          id="arrowhead"
+          viewBox="0 0 10 8"
+          refX="8.5"
+          refY="4"
+          markerUnits="userSpaceOnUse"
+          markerWidth="9"
+          markerHeight="7"
+          orient="auto-start-reverse"
         >
-            <path d="M 0 0 L 12 4 L 0 8 z" fill={COLORS.darkBorder} />
+          <path d="M 0 0.8 L 9 4 L 0 7.2 z" fill={COLORS.edgeArrow} />
         </marker>
+        <marker
+          id="arrowhead-selected"
+          viewBox="0 0 10 8"
+          refX="8.5"
+          refY="4"
+          markerUnits="userSpaceOnUse"
+          markerWidth="9"
+          markerHeight="7"
+          orient="auto-start-reverse"
+        >
+          <path d="M 0 0.8 L 9 4 L 0 7.2 z" fill={COLORS.edgeSelected} />
+        </marker>
+        <radialGradient id="canvasRadialGlow" cx="50%" cy="42%" r="65%">
+          <stop offset="0%" stopColor="#161B29" stopOpacity="0.6" />
+          <stop offset="100%" stopColor="#0B0C0F" stopOpacity="0" />
+        </radialGradient>
         {showGrid && (
-            <pattern id="dotGrid" width={GRID_SIZE} height={GRID_SIZE} patternUnits="userSpaceOnUse">
-                <circle cx="1" cy="1" r="1" className="fill-dark-border opacity-50" />
-            </pattern>
+          <pattern id="dotGrid" width={24} height={24} patternUnits="userSpaceOnUse">
+            <circle cx="1.5" cy="1.5" r="1.15" fill={COLORS.dotGrid} />
+          </pattern>
         )}
       </defs>
 
@@ -728,17 +768,25 @@ const NodePlannerCanvas = forwardRef<NodePlannerCanvasHandle, NodePlannerCanvasP
         y={gridRectY}
         width={gridRectWidth}
         height={gridRectHeight}
-        fill={COLORS.darkSurface}
+        fill={COLORS.canvas}
         className="svg-background-rect"
+      />
+      <rect
+        x={vbX}
+        y={vbY}
+        width={vbWidth}
+        height={vbHeight}
+        fill="url(#canvasRadialGlow)"
+        className="svg-background-rect pointer-events-none"
       />
       {showGrid && (
         <rect
-            x={gridRectX}
-            y={gridRectY}
-            width={gridRectWidth}
-            height={gridRectHeight}
-            fill="url(#dotGrid)"
-            className="svg-background-rect pointer-events-none"
+          x={gridRectX}
+          y={gridRectY}
+          width={gridRectWidth}
+          height={gridRectHeight}
+          fill="url(#dotGrid)"
+          className="svg-background-rect pointer-events-none"
         />
       )}
 

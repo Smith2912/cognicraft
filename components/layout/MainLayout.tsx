@@ -2,9 +2,9 @@ import React from 'react';
 
 interface MainLayoutProps {
   header: React.ReactNode;
-  left: React.ReactNode;
+  left?: React.ReactNode;
   canvas: React.ReactNode;
-  right: React.ReactNode;
+  right?: React.ReactNode;
   settings?: React.ReactNode;
   contextMenu?: React.ReactNode;
 }
@@ -18,9 +18,9 @@ const MainLayout: React.FC<MainLayoutProps> = ({
   contextMenu,
 }) => {
   return (
-    <div className="flex flex-col h-screen antialiased bg-dark-bg text-dark-text-primary">
+    <div className="flex flex-col h-screen antialiased bg-studio-canvas text-studio-text overflow-hidden">
       {header}
-      <div className="flex flex-1 overflow-hidden">
+      <div className="flex flex-1 min-h-0 overflow-hidden">
         {left}
         {canvas}
         {right}

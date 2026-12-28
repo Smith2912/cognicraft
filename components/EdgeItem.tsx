@@ -1,52 +1,80 @@
 import React from 'react';
 import { NodeData, Point } from '../types';
-import { NODE_WIDTH, NODE_HEIGHT } from '../constants';
+import { NODE_WIDTH, NODE_HEIGHT, COLORS } from '../constants';
+
+type HandleSide = 'top' | 'bottom' | 'left' | 'right';
 
 interface EdgeItemProps {
-  id: string; 
+  id: string;
   sourceNode: NodeData;
   targetNode: NodeData;
-  sourceHandlePosition?: 'top' | 'bottom' | 'left' | 'right';
-  targetHandlePosition?: 'top' | 'bottom' | 'left' | 'right';
-  isSelected: boolean; 
+  sourceHandlePosition?: HandleSide;
+  targetHandlePosition?: HandleSide;
+  isSelected: boolean;
   onEdgeClick: (edgeId: string) => void;
   onEdgeContextMenu?: (edgeId: string, clientX: number, clientY: number) => void;
 }
 
-const getHandlePosition = (node: NodeData, position?: 'top' | 'bottom' | 'left' | 'right'): Point => {
-    const w = node.width || NODE_WIDTH;
-    const h = node.height || NODE_HEIGHT;
-    let { x, y } = node;
+const getHandlePosition = (node: NodeData, position?: HandleSide): Point => {
+  const w = node.width || NODE_WIDTH;
+  const h = node.height || NODE_HEIGHT;
+  const { x, y } = node;
 
-    switch (position) {
-        case 'top': return { x: x + w / 2, y: y };
-        case 'bottom': return { x: x + w / 2, y: y + h };
-        case 'left': return { x: x, y: y + h / 2 };
-        case 'right': return { x: x + w, y: y + h / 2 };
-        default: return { x: x + w / 2, y: y + h / 2 }; 
-    }
+  switch (position) {
+    case 'top': return { x: x + w / 2, y };
+    case 'bottom': return { x: x + w / 2, y: y + h };
+    case 'left': return { x, y: y + h / 2 };
+    case 'right': return { x: x + w, y: y + h / 2 };
+    default: return { x: x + w / 2, y: y + h / 2 };
+  }
 };
 
-const EdgeItem = ({ 
-    id, 
-    sourceNode, 
-    targetNode, 
-    sourceHandlePosition, 
-    targetHandlePosition,
-    isSelected,
-    onEdgeClick,
-    onEdgeContextMenu
+const getHandleNormal = (position?: HandleSide, fallbackDx = 0, fallbackDy = 0): Point => {
+  switch (position) {
+    case 'top': return { x: 0, y: -1 };
+    case 'bottom': return { x: 0, y: 1 };
+    case 'left': return { x: -1, y: 0 };
+    case 'right': return { x: 1, y: 0 };
+    default: {
+      if (Math.abs(fallbackDx) >= Math.abs(fallbackDy)) {
+        return { x: fallbackDx >= 0 ? 1 : -1, y: 0 };
+      }
+      return { x: 0, y: fallbackDy >= 0 ? 1 : -1 };
+    }
+  }
+};
+
+const EdgeItem = ({
+  id,
+  sourceNode,
+  targetNode,
+  sourceHandlePosition,
+  targetHandlePosition,
+  isSelected,
+  onEdgeClick,
+  onEdgeContextMenu,
 }: EdgeItemProps): React.JSX.Element => {
   const p1 = getHandlePosition(sourceNode, sourceHandlePosition);
   const p2 = getHandlePosition(targetNode, targetHandlePosition);
 
   const dx = p2.x - p1.x;
   const dy = p2.y - p1.y;
-  const pathData = `M ${p1.x} ${p1.y} C ${p1.x + dx * 0.33} ${p1.y + dy * 0.33}, ${p2.x - dx * 0.33} ${p2.y - dy * 0.33}, ${p2.x} ${p2.y}`;
+  const dist = Math.hypot(dx, dy);
+  const offset = Math.max(48, Math.min(140, dist * 0.42));
+
+  const n1 = getHandleNormal(sourceHandlePosition, dx, dy);
+  const n2 = getHandleNormal(targetHandlePosition, -dx, -dy);
+
+  const c1x = p1.x + n1.x * offset;
+  const c1y = p1.y + n1.y * offset;
+  const c2x = p2.x + n2.x * offset;
+  const c2y = p2.y + n2.y * offset;
+
+  const pathData = `M ${p1.x} ${p1.y} C ${c1x} ${c1y}, ${c2x} ${c2y}, ${p2.x} ${p2.y}`;
 
   const handleMouseDown = (e: React.MouseEvent<SVGPathElement>) => {
-    e.stopPropagation(); 
-    onEdgeClick(id); 
+    e.stopPropagation();
+    onEdgeClick(id);
   };
 
   const handleContextMenu = (e: React.MouseEvent<SVGPathElement>) => {
@@ -57,17 +85,39 @@ const EdgeItem = ({
   };
 
   return (
-    <path
-      d={pathData}
-      className={isSelected ? "stroke-dark-accent" : "stroke-dark-border"}
-      strokeWidth={isSelected ? "3" : "2"} 
-      fill="none"
-      markerEnd="url(#arrowhead)"
-      onMouseDown={handleMouseDown}
-      onContextMenu={handleContextMenu}
-      style={{ cursor: 'pointer' }}
+    <g
+      className="cursor-pointer"
       aria-label={`Connection from ${sourceNode.title} to ${targetNode.title}${isSelected ? ' (Selected)' : ''}`}
-    />
+    >
+      {/* Generous invisible hit area for effortless clicking & right-clicking */}
+      <path
+        d={pathData}
+        stroke="transparent"
+        strokeWidth={14}
+        fill="none"
+        onMouseDown={handleMouseDown}
+        onContextMenu={handleContextMenu}
+      />
+      {isSelected && (
+        <path
+          d={pathData}
+          stroke="rgba(59, 130, 246, 0.25)"
+          strokeWidth={6}
+          fill="none"
+          strokeLinecap="round"
+          className="pointer-events-none"
+        />
+      )}
+      <path
+        d={pathData}
+        stroke={isSelected ? COLORS.edgeSelected : COLORS.edgeDefault}
+        strokeWidth={isSelected ? 2.25 : 1.75}
+        fill="none"
+        strokeLinecap="round"
+        markerEnd={isSelected ? 'url(#arrowhead-selected)' : 'url(#arrowhead)'}
+        className="pointer-events-none transition-colors duration-150"
+      />
+    </g>
   );
 };
 

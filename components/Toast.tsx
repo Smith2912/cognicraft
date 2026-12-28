@@ -1,4 +1,5 @@
 import React from 'react';
+import { XMarkIcon } from './icons';
 
 export type ToastType = 'info' | 'success' | 'warning' | 'error';
 
@@ -14,36 +15,40 @@ interface ToastProps {
   onDismiss: (id: string) => void;
 }
 
-const typeStyles: Record<ToastType, string> = {
-  info: 'border-blue-500/60 bg-blue-950/70 text-blue-100',
-  success: 'border-emerald-500/60 bg-emerald-950/70 text-emerald-100',
-  warning: 'border-amber-500/60 bg-amber-950/70 text-amber-100',
-  error: 'border-red-500/60 bg-red-950/70 text-red-100',
+const dotStyles: Record<ToastType, string> = {
+  info: 'bg-accent',
+  success: 'bg-emerald-400',
+  warning: 'bg-amber-400',
+  error: 'bg-rose-400',
 };
 
 const Toast: React.FC<ToastProps> = ({ toasts, onDismiss }) => {
   if (!toasts.length) return null;
 
   return (
-    <div className="fixed top-4 right-4 z-50 flex flex-col gap-3 max-w-sm">
-      {toasts.map(toast => (
+    <div className="fixed bottom-5 right-5 z-[60] flex flex-col gap-2 max-w-sm">
+      {toasts.map((toast) => (
         <div
           key={toast.id}
-          className={`rounded-lg border px-4 py-3 shadow-lg backdrop-blur ${typeStyles[toast.type]}`}
+          className="rounded-xl bg-[#151720]/96 backdrop-blur-md border border-white/[0.1] px-3.5 py-3 shadow-[0_14px_36px_rgba(0,0,0,0.58)] animate-fadeIn"
         >
           <div className="flex items-start justify-between gap-3">
-            <div>
-              <p className="text-sm font-semibold">{toast.title}</p>
-              {toast.description && (
-                <p className="text-xs text-white/80 mt-1">{toast.description}</p>
-              )}
+            <div className="flex items-start gap-2.5 min-w-0">
+              <span className={`w-2 h-2 rounded-full mt-1.5 flex-shrink-0 ${dotStyles[toast.type]}`} />
+              <div className="min-w-0">
+                <p className="text-[12.5px] font-semibold text-[#F3F4F6]">{toast.title}</p>
+                {toast.description && (
+                  <p className="text-[11.5px] text-[#9CA3B2] mt-0.5 leading-relaxed">{toast.description}</p>
+                )}
+              </div>
             </div>
             <button
+              type="button"
               onClick={() => onDismiss(toast.id)}
-              className="text-xs text-white/60 hover:text-white"
+              className="p-0.5 text-[#646C7E] hover:text-white rounded transition-colors flex-shrink-0"
               aria-label="Dismiss notification"
             >
-              ✕
+              <XMarkIcon className="w-3.5 h-3.5" />
             </button>
           </div>
         </div>
