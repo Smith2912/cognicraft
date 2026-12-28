@@ -21,30 +21,41 @@ Stop trying to hold an entire system architecture inside a linear chat thread or
 3. **Export as a one-shot Markdown spec** — Click **Settings → Export Plan as Markdown** to generate a cleanly categorized `.md` specification ready for humans or AI agents.
 4. **Ship in T3 Code or any IDE** — Drop the exported spec into a **T3 Code** thread/workspace to plan, execute, and verify end-to-end — or use it in **VS Code, Cursor, Windsurf, JetBrains IDEs, Neovim, Zed, Claude Code, Codex, GitHub Copilot**, or any Markdown-friendly tool.
 
-> **Note:** Local HTTP/WebSocket automation (OpenClaw) is completely **optional** and disabled by default unless you configure `OPENCLAW_TOKEN`. Native **T3 Code MCP integration** works zero-DB out of the box via `~/.cognicraft/store.json` or repo-local `.cognicraft/plan.json`.
+> **Note:** Local HTTP/WebSocket automation (OpenClaw) is completely **optional** and disabled by default unless you configure `OPENCLAW_TOKEN`. Native **T3 Code MCP integration** and the single-port **`cognicraft up`** Studio work zero-DB out of the box via `~/.cognicraft/store.json`, repo-local `.cognicraft/plan.json`, and built-in `node:sqlite` (`~/.cognicraft/index.db`).
+
+---
+
+## What's New in CogniCraft V2
+
+- **Single-Port Studio CLI (`cognicraft up`):** Launch the built UI, API, and WebSocket server together on `http://localhost:4173` (`npm run studio` or `node bin/cognicraft.mjs up [repo-path]`), plus `cognicraft status` and `cognicraft workspaces`.
+- **Hybrid Repo-Local Store + `node:sqlite` Index:** Git-tracked `.cognicraft/plan.json` (deterministic sorted JSON with trailing newline) paired with auto-generated `.gitignore`, ephemeral `runtime.local.json` (claims, drifts, autopilot state), and zero-dep `node:sqlite` (`~/.cognicraft/index.db`) for workspaces, chronological activity feed, and UI→Agent commands.
+- **Live Mission Control Drawer:** Real-time autopilot `Running`/`Paused` toggle, git branch/dirty pill, execution wave progress bars, inline `Dispatch`/`Retry`/`Release` commands, live SQLite activity stream, and 1-click **Copy Wave Prompt** for T3 Code.
+- **Smart Repo Grounder & Passive Drift Engine:** `scan_codebase` discovers stack, scripts, modules, routes, and git worktrees (with optional `autoPropose`). `check_drift` passively flags `DRIFT`/`MISSING` cards vs git dirty files and mtime after `verifiedAt`. Inspector includes an explicit user-clicked **Run Check** button (never auto-executes shell commands).
+- **Pro Canvas Leap:** `Ctrl/Cmd+K` Command Palette, Collapsible Epic/Wave Groups, `Canvas · Waves · Timeline` multi-view switcher, Interactive Minimap, and Focus Path Mode (`F`).
 
 ---
 
 ## T3 Code Native MCP Integration
 
-CogniCraft ships a self-contained **Model Context Protocol (MCP) server** ([`mcp-server/`](./mcp-server)) giving T3 Code agents (main + delegated subagents) and any MCP-compatible IDE full read/write access to your architecture graphs, task statuses, and specs — with **zero PostgreSQL required**.
+CogniCraft ships a self-contained **Model Context Protocol (MCP) server** ([`mcp-server/`](./mcp-server)) giving T3 Code agents (main + delegated subagents) and any MCP-compatible IDE full read/write access to your architecture graphs, Mission Control waves, drift reports, and specs — with **zero PostgreSQL required**.
 
 ```text
 T3 Code Agents (main + subagents)
-        │  MCP stdio (26 tools + 4 resources)
+        │  MCP stdio (35 tools + 5 resources/templates)
         ▼
-┌────────────────────────────┐
-│      cognicraft-mcp        │  (mcp-server/dist/index.js)
+┌────────────────────────────┐      ~/.cognicraft/index.db (node:sqlite)
+│      cognicraft-mcp        │◄────► workspaces · activity_events · ui_commands
 │ • lockfile atomic claims   │
-│ • verification proof       │
-│ • proposal approval queue  │
+│ • repo grounder & drift    │
+│ • proposals & wave groups  │
 └─────────────┬──────────────┘
-              │  atomic JSON writes (~/.cognicraft/store.json or <repo>/.cognicraft/plan.json)
+              │  hybrid split (<repo>/.cognicraft/plan.json + runtime.local.json)
               ▼
 ┌────────────────────────────┐    WebSocket live sync    ┌─────────────────────────┐
-│ Backend /api/v1/workspace  │ ◄───────────────────────► │ Obsidian Studio UI      │
-│ (loopback-only, no DB)     │    (fs.watch + originId)  │ (● MCP Live + banner)   │
-└────────────────────────────┘                           └─────────────────────────┘
+│ Backend /api/v1/workspace  │ ◄───────────────────────► │ Obsidian Studio V2 UI   │
+│ cognicraft up (:4173)      │    (fs.watch + originId)  │ Canvas·Waves·Timeline   │
+└────────────────────────────┘                           │ Mission · Drift · ⌘K    │
+                                                         └─────────────────────────┘
 ```
 
 ### Build & Register in T3 Code
@@ -68,30 +79,38 @@ Register the server in T3 Code (via `t3_mcp_server_update` or MCP config):
 }
 ```
 
-- **Shared live Studio board:** Omit `workspacePath` (defaults to `~/.cognicraft/store.json`, override with `COGNICRAFT_STORE_PATH`). When the backend runs (`npm run dev` in `backend/`), edits made by agents stream live to the browser UI with an **`● MCP Live`** badge, and UI edits sync right back.
-- **Git-versioned repo board:** Pass `workspacePath: "/path/to/repo"` on any tool call to target `<repo>/.cognicraft/plan.json`.
-- **Companion agent skill:** See [`skills/cognicraft/SKILL.md`](./skills/cognicraft/SKILL.md) for recommended multi-agent planning & `get_ready_tasks` conventions.
+- **Shared live Studio board:** Omit `workspacePath` (defaults to `~/.cognicraft/store.json`, override with `COGNICRAFT_STORE_PATH`). Edits stream live to the browser UI with an **`● MCP Live`** badge, and UI edits sync right back.
+- **Git-versioned repo board:** Pass `workspacePath: "/path/to/repo"` on any tool call to target `<repo>/.cognicraft/plan.json` (ephemeral claims, drifts, and autopilot state automatically isolate into `.cognicraft/runtime.local.json`).
+- **Optional auto-boot:** Set `COGNICRAFT_AUTO_UI=1` on the MCP server env to spawn `cognicraft up --no-open` automatically when Studio isn't already running.
+- **Companion agent skill:** See [`skills/cognicraft/SKILL.md`](./skills/cognicraft/SKILL.md) for recommended multi-agent planning & `get_mission_state` conventions.
 
-### MCP Tools (26) & Resources (4)
+### MCP Tools (35) & Resources (5)
 
 | Group | Tools |
 | --- | --- |
-| **Projects** | `list_projects`, `get_project`, `create_project`, `update_project`, `delete_project` |
-| **Read & Dispatch** | `get_canvas`, `get_node`, `search_nodes`, `get_ready_tasks` (excludes actively claimed nodes; surfaces expired claims) |
-| **Agentic Control Plane** | `claim_task` (cross-process lockfile + expiring lease), `release_task`, `verify_node` (summary, command, `filesTouched`, criteria), `complete_task` (enforces `requireVerification` + returns `newlyUnlockedTasks`), `propose_plan`, `list_proposals`, `review_proposal` |
-| **Graph Mutations** | `create_node`, `update_node`, `delete_node`, `create_subtasks`, `create_edge`, `delete_edge`, `bulk_apply` (`ref` aliases + `autoLayout`), `auto_layout` |
-| **Specs** | `export_markdown_spec` (includes claims, criteria & verification proof), `import_markdown_spec` |
+| **Projects (5)** | `list_projects`, `get_project`, `create_project`, `update_project`, `delete_project` |
+| **Read & Dispatch (4)** | `get_canvas`, `get_node`, `search_nodes`, `get_ready_tasks` (excludes actively claimed nodes; surfaces expired claims) |
+| **Agentic Control Plane (7)** | `claim_task` (lockfile + lease + `autopilot_paused` gate), `release_task`, `verify_node`, `complete_task` (returns `newlyUnlockedTasks`), `propose_plan`, `list_proposals`, `review_proposal` |
+| **Mission, Telemetry & Groups (7)** | `get_mission_state`, `log_activity`, `poll_commands`, `ack_command`, `create_group`, `update_group`, `delete_group` |
+| **Repo Grounding & Drift (2)** | `scan_codebase` (stack/scripts/modules/routes/git + optional `autoPropose`), `check_drift` (passive read-only drift detection) |
+| **Graph Mutations (8)** | `create_node`, `update_node`, `delete_node`, `create_subtasks`, `create_edge`, `delete_edge`, `bulk_apply` (`ref` aliases + `autoLayout`), `auto_layout` |
+| **Specs (2)** | `export_markdown_spec`, `import_markdown_spec` |
 
-Resources: `cognicraft://projects`, `cognicraft://project/{projectId}/canvas`, `cognicraft://project/{projectId}/spec.md`, `cognicraft://project/{projectId}/proposals`.
+Resources: `cognicraft://projects`, `cognicraft://project/{projectId}/canvas`, `cognicraft://project/{projectId}/spec.md`, `cognicraft://project/{projectId}/proposals`, `cognicraft://project/{projectId}/mission`.
 
 ---
 
 ## Visual Walkthrough
 
-### Node Editor & GitHub Issue Linking
-Select any node to edit its title, description, status, icon, tags, and linked GitHub Issue — or generate descriptions and non-overlapping subtasks directly into the graph.
+### Node Editor, Focus Path & Verification Check
+Select any node to edit details, linked files, passive drift status, acceptance criteria, and run explicit user-clicked verification commands — with Focus Path Mode (`F`) dimming unrelated branches.
 
 ![Node Editor Sidebar and Selected Node](./docs/screenshots/node-editor.png)
+
+### Waves Board & Command Palette (`⌘K`)
+Switch instantly between `Canvas`, `Waves`, and `Timeline` views, copy T3 Code prompts per wave, and navigate everything with `Ctrl/Cmd+K`.
+
+![Waves Board and Command Palette](./docs/screenshots/waves-and-palette.png)
 
 ### Application Settings, Team Roles & Markdown Export
 Manage multiple projects with owner/editor/viewer roles, toggle AI action approval gating (**enabled by default**), connect optional GitHub OAuth cloud sync, and export your full plan as Markdown.
@@ -132,6 +151,9 @@ Exported tasks use standard GitHub-Flavored Markdown checkboxes (`[x]` for Done,
 
 | Shortcut / Action | Behavior |
 | --- | --- |
+| `Ctrl/Cmd + K` | Open Command Palette (jump to nodes, views, autopilot, drift, workspaces) |
+| `F` | Toggle Focus Path Mode (highlight upstream/downstream lineage) |
+| `M` | Toggle interactive canvas minimap |
 | Double-click canvas | Create a new node at cursor |
 | Right-click canvas / edge | Context menu (create, copy, paste, delete edge) |
 | `Ctrl/Cmd + C` / `Ctrl/Cmd + V` | Copy / paste selected nodes (and internal edges) |
@@ -153,7 +175,19 @@ Exported tasks use standard GitHub-Flavored Markdown checkboxes (`[x]` for Done,
 
 ## Quick Start
 
-### Option 1: Instant Offline Mode (Frontend Only)
+### Option 1: Single-Port Studio V2 (`cognicraft up`) — Recommended
+Zero PostgreSQL required — builds and serves the UI, API, WebSocket live sync, and `node:sqlite` Mission Control together on one port:
+
+```bash
+npm install && npm run build
+cd backend && npm install && npm run build && cd ..
+cd mcp-server && npm install && npm run build && cd ..
+npm run studio
+```
+
+Open `http://localhost:4173` (or target a specific repo with `node bin/cognicraft.mjs up /path/to/repo --port 4173`).
+
+### Option 2: Instant Offline Mode (Frontend Only)
 No database or API keys required — works out of the box in `localStorage`:
 
 ```bash
@@ -245,14 +279,15 @@ cognicraft/
 ├── App.tsx                  # Main workspace state & orchestration
 ├── AppWithAuth.tsx          # AuthWrapper + MigrationDialog shell
 ├── appReducer.ts            # Canvas state & bounded undo/redo reducer
-├── components/              # Canvas, NodeItem, EdgeItem, NodeEditorSidebar, ChatPanel, SettingsPanel, Header
-├── services/                # API client, auth, DTO mappers, layout, Markdown export, persistence, URL/UUID utils
+├── bin/cognicraft.mjs         # Single-port CLI (up / status / workspaces)
+├── components/              # Canvas, Minimap, Groups, Waves, Timeline, CommandPalette, MissionControlPanel, Inspector, Settings
+├── services/                # API client, graphUtils, missionUtils, layout, Markdown export, workspace sync
 ├── tests/                   # Frontend Vitest suites
 ├── backend/
-│   ├── src/                 # Express server, routes, Sequelize models, workspace & OpenClaw hubs, migrations
+│   ├── src/                 # Express server, workspace & drift routes, node:sqlite indexDb, repoGrounder
 │   └── tests/               # Backend Vitest + Supertest suites
 ├── mcp-server/
-│   ├── src/                 # cognicraft-mcp stdio server (26 tools, 4 resources, lockfile claims, proposals, layout, Markdown I/O)
+│   ├── src/                 # cognicraft-mcp stdio server (35 tools, 5 resources, hybrid split, indexDb, repoGrounder)
 │   └── tests/               # MCP InMemoryTransport integration suite
 ├── skills/cognicraft/       # Companion T3 Code agent workflow skill (SKILL.md)
 ├── docs/                    # Setup guides, architecture notes, and screenshots

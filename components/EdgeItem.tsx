@@ -11,6 +11,8 @@ interface EdgeItemProps {
   sourceHandlePosition?: HandleSide;
   targetHandlePosition?: HandleSide;
   isSelected: boolean;
+  isDimmed?: boolean;
+  isHighlighted?: boolean;
   onEdgeClick: (edgeId: string) => void;
   onEdgeContextMenu?: (edgeId: string, clientX: number, clientY: number) => void;
 }
@@ -51,6 +53,8 @@ const EdgeItem = ({
   sourceHandlePosition,
   targetHandlePosition,
   isSelected,
+  isDimmed = false,
+  isHighlighted = false,
   onEdgeClick,
   onEdgeContextMenu,
 }: EdgeItemProps): React.JSX.Element => {
@@ -87,6 +91,8 @@ const EdgeItem = ({
   return (
     <g
       className="cursor-pointer"
+      opacity={isDimmed ? 0.14 : 1}
+      style={{ transition: 'opacity 150ms ease' }}
       aria-label={`Connection from ${sourceNode.title} to ${targetNode.title}${isSelected ? ' (Selected)' : ''}`}
     >
       {/* Generous invisible hit area for effortless clicking & right-clicking */}
@@ -98,11 +104,11 @@ const EdgeItem = ({
         onMouseDown={handleMouseDown}
         onContextMenu={handleContextMenu}
       />
-      {isSelected && (
+      {(isSelected || isHighlighted) && (
         <path
           d={pathData}
-          stroke="rgba(59, 130, 246, 0.25)"
-          strokeWidth={6}
+          stroke={isSelected ? 'rgba(59, 130, 246, 0.25)' : 'rgba(96, 165, 250, 0.2)'}
+          strokeWidth={isSelected ? 6 : 5}
           fill="none"
           strokeLinecap="round"
           className="pointer-events-none"
@@ -110,11 +116,11 @@ const EdgeItem = ({
       )}
       <path
         d={pathData}
-        stroke={isSelected ? COLORS.edgeSelected : COLORS.edgeDefault}
-        strokeWidth={isSelected ? 2.25 : 1.75}
+        stroke={isSelected ? COLORS.edgeSelected : isHighlighted ? '#60A5FA' : COLORS.edgeDefault}
+        strokeWidth={isSelected ? 2.25 : isHighlighted ? 2.1 : 1.75}
         fill="none"
         strokeLinecap="round"
-        markerEnd={isSelected ? 'url(#arrowhead-selected)' : 'url(#arrowhead)'}
+        markerEnd={isSelected || isHighlighted ? 'url(#arrowhead-selected)' : 'url(#arrowhead)'}
         className="pointer-events-none transition-colors duration-150"
       />
     </g>

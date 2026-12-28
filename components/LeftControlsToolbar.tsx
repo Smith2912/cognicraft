@@ -27,6 +27,12 @@ interface LeftControlsToolbarProps {
   nodesCount: number;
   edgesCount?: number;
   isWorkspaceSyncActive?: boolean;
+  focusPathMode?: boolean;
+  onToggleFocusPath?: () => void;
+  showMinimap?: boolean;
+  onToggleMinimap?: () => void;
+  canGroupSelected?: boolean;
+  onGroupSelected?: () => void;
 }
 
 const Divider: React.FC = () => (
@@ -50,6 +56,12 @@ const LeftControlsToolbar: React.FC<LeftControlsToolbarProps> = ({
   nodesCount,
   edgesCount = 0,
   isWorkspaceSyncActive = false,
+  focusPathMode = false,
+  onToggleFocusPath,
+  showMinimap = true,
+  onToggleMinimap,
+  canGroupSelected = false,
+  onGroupSelected,
 }) => {
   const btnClass =
     'p-2 rounded-lg text-[#9CA3B2] hover:text-[#F3F4F6] hover:bg-white/[0.07] transition-colors duration-150 disabled:opacity-35 disabled:cursor-not-allowed disabled:hover:bg-transparent disabled:hover:text-[#9CA3B2] focus:outline-none focus:ring-1 focus:ring-accent/60';
@@ -113,6 +125,52 @@ const LeftControlsToolbar: React.FC<LeftControlsToolbarProps> = ({
         >
           <MaximizeIcon className="w-4 h-4" />
         </button>
+
+        {(onToggleFocusPath || onToggleMinimap || (canGroupSelected && onGroupSelected)) && (
+          <>
+            <Divider />
+            {onToggleFocusPath && (
+              <button
+                type="button"
+                onClick={onToggleFocusPath}
+                className={`px-2 py-1.5 rounded-lg font-mono text-[10.5px] font-medium transition-colors duration-150 ${
+                  focusPathMode
+                    ? 'text-[#93C5FD] bg-accent/18 ring-1 ring-accent/35'
+                    : 'text-[#9CA3B2] hover:text-[#F3F4F6] hover:bg-white/[0.07]'
+                }`}
+                title="Focus Path Mode (F): highlight upstream/downstream lineage"
+                aria-pressed={focusPathMode}
+              >
+                Path
+              </button>
+            )}
+            {onToggleMinimap && (
+              <button
+                type="button"
+                onClick={onToggleMinimap}
+                className={`px-2 py-1.5 rounded-lg font-mono text-[10.5px] font-medium transition-colors duration-150 ${
+                  showMinimap
+                    ? 'text-[#93C5FD] bg-accent/14 ring-1 ring-accent/25'
+                    : 'text-[#9CA3B2] hover:text-[#F3F4F6] hover:bg-white/[0.07]'
+                }`}
+                title="Toggle Minimap (M)"
+                aria-pressed={showMinimap}
+              >
+                Map
+              </button>
+            )}
+            {canGroupSelected && onGroupSelected && (
+              <button
+                type="button"
+                onClick={onGroupSelected}
+                className="px-2 py-1.5 rounded-lg font-mono text-[10.5px] font-medium text-[#93C5FD] bg-white/[0.05] hover:bg-accent/20 border border-white/[0.08] transition-colors"
+                title="Group selected nodes into a collapsible epic container"
+              >
+                Group
+              </button>
+            )}
+          </>
+        )}
 
         <Divider />
 

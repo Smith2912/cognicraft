@@ -8,6 +8,7 @@ interface NodeItemProps {
   node: NodeData;
   isSelected: boolean;
   isConnecting: boolean;
+  isDimmed?: boolean;
   onNodeMouseDown: (e: React.MouseEvent<SVGGElement>, nodeId: string) => void;
   onNodeClick: (e: React.MouseEvent<SVGGElement>, nodeId: string) => void;
   onConnectStart: (nodeId: string, position: 'top' | 'bottom' | 'left' | 'right', shiftKey: boolean) => void;
@@ -28,6 +29,7 @@ const NodeItem: React.FC<NodeItemProps> = ({
   node,
   isSelected,
   isConnecting,
+  isDimmed = false,
   onNodeMouseDown,
   onNodeClick,
   onConnectStart,
@@ -69,6 +71,8 @@ const NodeItem: React.FC<NodeItemProps> = ({
       transform={`translate(${node.x}, ${node.y})`}
       onMouseDown={(e) => onNodeMouseDown(e, node.id)}
       onClick={(e) => onNodeClick(e, node.id)}
+      opacity={isDimmed ? 0.2 : 1}
+      style={{ transition: 'opacity 150ms ease' }}
       className={`grab ${isConnecting ? 'cursor-crosshair' : ''}`}
       aria-label={`Node: ${node.title}, Status: ${node.status}${isSelected ? ', Selected' : ''}`}
     >
@@ -224,7 +228,7 @@ const NodeItem: React.FC<NodeItemProps> = ({
                 {tagsToDisplay.map((tag) => (
                   <span
                     key={tag}
-                    className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-white/[0.04] border border-white/[0.06] text-[#9EA7B8] truncate max-w-[78px]"
+                    className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-white/[0.04] border border-white/[0.06] text-[#9EA7B8] truncate max-w-[104px]"
                   >
                     {tag}
                   </span>

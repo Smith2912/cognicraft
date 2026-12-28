@@ -31,6 +31,7 @@ interface HeaderProps {
   filteredNodesCount?: number;
   isRightPanelOpen?: boolean;
   onToggleRightPanel?: () => void;
+  onOpenCommandPalette?: () => void;
 }
 
 const Header: React.FC<HeaderProps> = ({
@@ -50,6 +51,7 @@ const Header: React.FC<HeaderProps> = ({
   filteredNodesCount = 0,
   isRightPanelOpen = true,
   onToggleRightPanel,
+  onOpenCommandPalette,
 }) => {
   const [isProjectMenuOpen, setIsProjectMenuOpen] = useState(false);
   const menuRef = useRef<HTMLDivElement>(null);
@@ -175,7 +177,7 @@ const Header: React.FC<HeaderProps> = ({
               className="w-full bg-transparent text-[12.5px] text-[#F3F4F6] placeholder-[#646C7E] focus:outline-none"
               aria-label="Search nodes"
             />
-            {hasSearchQuery && (
+            {hasSearchQuery ? (
               <>
                 <span className="font-mono text-[10.5px] text-[#7E8799] flex-shrink-0">
                   {filteredNodesCount}/{nodesCount}
@@ -189,6 +191,18 @@ const Header: React.FC<HeaderProps> = ({
                   <XMarkIcon className="w-3.5 h-3.5" />
                 </button>
               </>
+            ) : (
+              onOpenCommandPalette && (
+                <button
+                  type="button"
+                  onClick={onOpenCommandPalette}
+                  className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-white/[0.06] hover:bg-white/[0.12] border border-white/[0.09] text-[#8E96A8] hover:text-[#F3F4F6] transition-colors flex-shrink-0"
+                  title="Open Command Palette (Ctrl/Cmd+K)"
+                  aria-label="Open Command Palette"
+                >
+                  ⌘K
+                </button>
+              )
             )}
           </div>
         )}

@@ -1,6 +1,6 @@
 
-import React, { useState, useCallback, useRef, useEffect, useImperativeHandle, forwardRef } from 'react';
-import { NodeData, EdgeData, Point } from '../types';
+import React, { useState, useCallback, useRef, useEffect, useImperativeHandle, forwardRef, useMemo } from 'react';
+import { NodeData, EdgeData, NodeGroup, NodeStatus, Point } from '../types';
 import {
     NODE_WIDTH, NODE_HEIGHT,
     INITIAL_VIEWBOX_WIDTH, INITIAL_VIEWBOX_HEIGHT,
@@ -9,8 +9,10 @@ import {
     GRID_SIZE, COLORS
 } from '../constants';
 import { generateUuid } from '../services/id';
+import { computeFocusLineage, computeGroupFrame } from '../services/graphUtils';
 import NodeItem from './NodeItem';
 import EdgeItem from './EdgeItem';
+import CanvasMinimap from './CanvasMinimap';
 
 export interface NodePlannerCanvasHandle {
   zoomInCanvas: () => void;
@@ -18,11 +20,16 @@ export interface NodePlannerCanvasHandle {
   resetZoom: () => void;
   fitView: (nodesToFit?: NodeData[]) => void;
   focusNode: (nodeId: string) => void;
+  panToPoint: (x: number, y: number) => void;
 }
 
 interface NodePlannerCanvasProps {
   nodes: NodeData[];
   edges: EdgeData[];
+  groups?: NodeGroup[];
+  onToggleGroupCollapse?: (groupId: string) => void;
+  focusPathMode?: boolean;
+  showMinimap?: boolean;
   setNodes: (updater: React.SetStateAction<NodeData[]>) => void;
   setEdges: (updater: React.SetStateAction<EdgeData[]>) => void;
   selectedNodeIds: string[];
@@ -44,6 +51,10 @@ const generateEdgeId = (): string => generateUuid();
 const NodePlannerCanvas = forwardRef<NodePlannerCanvasHandle, NodePlannerCanvasProps>(({
   nodes,
   edges,
+  groups = [],
+  onToggleGroupCollapse,
+  focusPathMode = false,
+  showMinimap = true,
   setNodes,
   setEdges,
   selectedNodeIds,
@@ -215,6 +226,14 @@ const NodePlannerCanvas = forwardRef<NodePlannerCanvasHandle, NodePlannerCanvasP
       setViewBox((current) => [
         centerX - current[2] / 2,
         centerY - current[3] / 2,
+        current[2],
+        current[3],
+      ]);
+    },
+    panToPoint: (x: number, y: number) => {
+      setViewBox((current) => [
+        x - current[2] / 2,
+        y - current[3] / 2,
         current[2],
         current[3],
       ]);
@@ -725,7 +744,60 @@ const NodePlannerCanvas = forwardRef<NodePlannerCanvasHandle, NodePlannerCanvasP
   const gridRectHeight = vbHeight * (1 + 2 * BORDER_BUFFER_FACTOR);
 
 
+  const groupFrames = useMemo(() => {
+    return groups
+      .map((group) => {
+        const frame = computeGroupFrame(group, nodes);
+        return frame ? { group, frame } : null;
+      })
+      .filter((entry): entry is NonNullable<typeof entry> => entry !== null);
+  }, [groups, nodes]);
+
+  const { hiddenNodeIds, collapsedAnchorByNodeId, collapsedGroupIdByNodeId } = useMemo(() => {
+    const hidden = new Set<string>();
+    const anchorMap = new Map<string, NodeData>();
+    const groupMap = new Map<string, string>();
+    for (const { group, frame } of groupFrames) {
+      if (!group.collapsed) continue;
+      const virtualNode: NodeData = {
+        id: `group:${group.id}`,
+        title: group.title,
+        description: '',
+        status: frame.doneCount === frame.memberNodes.length && frame.memberNodes.length > 0 ? NodeStatus.Done : NodeStatus.InProgress,
+        x: frame.x,
+        y: frame.y,
+        width: frame.width,
+        height: frame.height,
+      };
+      for (const member of frame.memberNodes) {
+        hidden.add(member.id);
+        anchorMap.set(member.id, virtualNode);
+        groupMap.set(member.id, group.id);
+      }
+    }
+    return {
+      hiddenNodeIds: hidden,
+      collapsedAnchorByNodeId: anchorMap,
+      collapsedGroupIdByNodeId: groupMap,
+    };
+  }, [groupFrames]);
+
+  const focusLineage = useMemo(() => {
+    if (!focusPathMode || selectedNodeIds.length === 0) return null;
+    return computeFocusLineage(selectedNodeIds, edges);
+  }, [focusPathMode, selectedNodeIds, edges]);
+
+  const handleMinimapPan = useCallback((worldX: number, worldY: number) => {
+    setViewBox((current) => [
+      worldX - current[2] / 2,
+      worldY - current[3] / 2,
+      current[2],
+      current[3],
+    ]);
+  }, []);
+
   return (
+    <div className="relative w-full h-full">
     <svg
       ref={svgRef}
       width="100%"
@@ -804,31 +876,155 @@ const NodePlannerCanvas = forwardRef<NodePlannerCanvasHandle, NodePlannerCanvasP
       )}
 
 
-      {edges.map(edge => {
-        const sourceNode = nodes.find(n => n.id === edge.sourceId);
-        const targetNode = nodes.find(n => n.id === edge.targetId);
-        if (!sourceNode || !targetNode) return null;
+      {/* Collapsible Epic / Wave Group Frames (behind edges & nodes) */}
+      {groupFrames.map(({ group, frame }) => {
+        const accentColor = group.color || '#3B82F6';
+        const total = frame.memberNodes.length;
+        const pct = total > 0 ? Math.round((frame.doneCount / total) * 100) : 0;
+
+        if (group.collapsed) {
+          return (
+            <g key={group.id} transform={`translate(${frame.x}, ${frame.y})`}>
+              <rect
+                width={frame.width}
+                height={frame.height}
+                rx={12}
+                fill="#141722"
+                stroke={accentColor}
+                strokeOpacity={0.55}
+                strokeWidth={1.5}
+                style={{ filter: 'drop-shadow(0 10px 24px rgba(0,0,0,0.5))' }}
+              />
+              <rect
+                x={1}
+                y={12}
+                width={4}
+                height={Math.max(20, frame.height - 24)}
+                rx={2}
+                fill={accentColor}
+              />
+              <foreignObject x={0} y={0} width={frame.width} height={frame.height}>
+                <div className="h-full px-3.5 py-2 flex flex-col justify-between select-none">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[12.5px] font-semibold text-[#F3F4F6] truncate">
+                      {group.title}
+                    </span>
+                    <button
+                      type="button"
+                      onMouseDown={(e) => e.stopPropagation()}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onToggleGroupCollapse?.(group.id);
+                      }}
+                      className="px-1.5 py-0.5 rounded font-mono text-[9.5px] font-medium bg-white/[0.08] hover:bg-white/[0.15] text-[#E5E7EB] border border-white/[0.1] flex-shrink-0"
+                    >
+                      + Expand
+                    </button>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <div className="flex-1 h-1 rounded-full bg-white/[0.08] overflow-hidden">
+                      <div
+                        className="h-full rounded-full"
+                        style={{ width: `${pct}%`, backgroundColor: accentColor }}
+                      />
+                    </div>
+                    <span className="font-mono text-[9.5px] text-[#9CA3B2] flex-shrink-0">
+                      {total} nodes · {frame.doneCount}/{total}
+                    </span>
+                  </div>
+                </div>
+              </foreignObject>
+            </g>
+          );
+        }
+
         return (
-            <EdgeItem 
+          <g key={group.id} transform={`translate(${frame.x}, ${frame.y})`}>
+            <rect
+              width={frame.width}
+              height={frame.height}
+              rx={16}
+              fill={accentColor}
+              fillOpacity={0.045}
+              stroke={accentColor}
+              strokeOpacity={0.32}
+              strokeWidth={1.25}
+              strokeDasharray="6 4"
+              className="pointer-events-none"
+            />
+            <foreignObject x={12} y={8} width={Math.max(160, frame.width - 24)} height={28}>
+              <div className="flex items-center justify-between gap-2 select-none">
+                <div className="inline-flex items-center gap-2 px-2 py-0.5 rounded-md bg-[#111319]/92 border border-white/[0.08]">
+                  <span
+                    className="w-2 h-2 rounded-full flex-shrink-0"
+                    style={{ backgroundColor: accentColor }}
+                  />
+                  <span className="text-[11px] font-semibold text-[#E5E7EB] truncate max-w-[240px]">
+                    {group.title}
+                  </span>
+                  <span className="font-mono text-[9.5px] text-[#8E96A8]">
+                    {frame.doneCount}/{total}
+                  </span>
+                </div>
+                {onToggleGroupCollapse && (
+                  <button
+                    type="button"
+                    onMouseDown={(e) => e.stopPropagation()}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onToggleGroupCollapse(group.id);
+                    }}
+                    className="w-5 h-5 rounded-md bg-[#111319]/92 hover:bg-white/[0.12] border border-white/[0.1] text-[#9CA3B2] hover:text-white flex items-center justify-center font-mono text-[12px] leading-none"
+                    title={`Collapse ${group.title}`}
+                    aria-label={`Collapse ${group.title}`}
+                  >
+                    −
+                  </button>
+                )}
+              </div>
+            </foreignObject>
+          </g>
+        );
+      })}
+
+      {edges.map(edge => {
+        const srcGroupId = collapsedGroupIdByNodeId.get(edge.sourceId);
+        const tgtGroupId = collapsedGroupIdByNodeId.get(edge.targetId);
+        if (srcGroupId && srcGroupId === tgtGroupId) return null;
+
+        const sourceNode = collapsedAnchorByNodeId.get(edge.sourceId) || nodes.find(n => n.id === edge.sourceId);
+        const targetNode = collapsedAnchorByNodeId.get(edge.targetId) || nodes.find(n => n.id === edge.targetId);
+        if (!sourceNode || !targetNode) return null;
+
+        const isEdgeHighlighted = Boolean(focusLineage?.edgeIds.has(edge.id));
+        const isEdgeDimmed = Boolean(focusLineage && !isEdgeHighlighted);
+
+        return (
+            <EdgeItem
                 key={edge.id}
-                id={edge.id} 
+                id={edge.id}
                 sourceNode={sourceNode}
                 targetNode={targetNode}
                 sourceHandlePosition={edge.sourceHandle}
                 targetHandlePosition={edge.targetHandle}
                 isSelected={edge.id === selectedEdgeId}
+                isDimmed={isEdgeDimmed}
+                isHighlighted={isEdgeHighlighted}
                 onEdgeClick={handleEdgeClick}
                 onEdgeContextMenu={handleEdgeContextMenu}
             />
         );
       })}
 
-      {nodes.map(node => (
+      {nodes
+        .filter((node) => !hiddenNodeIds.has(node.id))
+        .map(node => (
         <NodeItem
           key={node.id}
           node={node}
           isSelected={selectedNodeIds.includes(node.id)}
           isConnecting={!!connectingInfo}
+          isDimmed={Boolean(focusLineage && !focusLineage.nodeIds.has(node.id))}
           onNodeMouseDown={handleNodeMouseDown}
           onNodeClick={handleNodeClick}
           onConnectStart={handleConnectStart}
@@ -838,6 +1034,16 @@ const NodePlannerCanvas = forwardRef<NodePlannerCanvasHandle, NodePlannerCanvasP
       {renderTemporaryConnectingLine()}
       {renderSelectionRect()}
     </svg>
+    {showMinimap && nodes.length > 0 && (
+      <CanvasMinimap
+        nodes={nodes}
+        groups={groups}
+        viewBox={viewBox}
+        selectedNodeIds={selectedNodeIds}
+        onPanTo={handleMinimapPan}
+      />
+    )}
+    </div>
   );
 });
 

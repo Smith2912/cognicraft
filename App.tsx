@@ -1,5 +1,5 @@
 import React, { useState, useCallback, useEffect, useRef, useReducer, useMemo } from 'react';
-import { NodeData, EdgeData, NodeStatus, Point, ChatMessage, AiAction, AutopilotState, PlanProposal, UiCommandType, User as LegacyUser, Project as LegacyProject } from './types';
+import { NodeData, EdgeData, NodeGroup, NodeStatus, Point, ChatMessage, AiAction, AutopilotState, PlanProposal, UiCommandType, WorkspaceRegistration, User as LegacyUser, Project as LegacyProject } from './types';
 import { NODE_WIDTH, NODE_HEIGHT, GRID_SIZE } from './constants';
 import { appReducer, createInitialAppState, HistoryState, StateUpdater } from './appReducer';
 import { getAiProvider } from './services/aiProvider';
@@ -29,6 +29,9 @@ import NodePlannerCanvas, { NodePlannerCanvasHandle } from './components/NodePla
 import NodeEditorSidebar from './components/NodeEditorSidebar';
 import ChatPanel from './components/ChatPanel';
 import MissionControlPanel from './components/MissionControlPanel';
+import WavesBoardView from './components/WavesBoardView';
+import TimelineView from './components/TimelineView';
+import CommandPalette from './components/CommandPalette';
 import Header from './components/Header';
 import LeftControlsToolbar from './components/LeftControlsToolbar';
 import SettingsPanel from './components/SettingsPanel';
@@ -76,14 +79,25 @@ const App: React.FC<AppProps> = ({ authState }) => {
   const [loadedProjectId, setLoadedProjectId] = useState<string | null>(null);
   const [isWorkspaceSyncActive, setIsWorkspaceSyncActive] = useState<boolean>(false);
   const [workspaceProposals, setWorkspaceProposals] = useState<PlanProposal[]>([]);
+  const [workspaceGroups, setWorkspaceGroups] = useState<NodeGroup[]>([]);
   const [isReviewingProposal, setIsReviewingProposal] = useState<boolean>(false);
   const [missionState, setMissionState] = useState<MissionStateResponse | null>(null);
   const [gitTelemetry, setGitTelemetry] = useState<GitTelemetry | null>(null);
   const [isMissionBusy, setIsMissionBusy] = useState<boolean>(false);
+  const [activeView, setActiveView] = useState<'canvas' | 'waves' | 'timeline'>('canvas');
+  const [focusPathMode, setFocusPathMode] = useState<boolean>(false);
+  const [showMinimap, setShowMinimap] = useState<boolean>(true);
+  const [isCommandPaletteOpen, setIsCommandPaletteOpen] = useState<boolean>(false);
+  const [registeredWorkspaces, setRegisteredWorkspaces] = useState<WorkspaceRegistration[]>([]);
   const isWorkspaceSyncActiveRef = useRef<boolean>(false);
   const skipNextInspectorSwitchRef = useRef<boolean>(false);
+  const workspaceGroupsRef = useRef<NodeGroup[]>([]);
   const lastSyncedWorkspaceHashRef = useRef<Map<string, string>>(new Map());
   const workspaceSaveTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    workspaceGroupsRef.current = workspaceGroups;
+  }, [workspaceGroups]);
 
   useEffect(() => {
     isWorkspaceSyncActiveRef.current = isWorkspaceSyncActive;
@@ -174,12 +188,16 @@ const App: React.FC<AppProps> = ({ authState }) => {
   const refreshMissionTelemetry = useCallback(async (projectId: string) => {
     if (!projectId || !isWorkspaceSyncActiveRef.current) return;
     try {
-      const [mission, git] = await Promise.all([
+      const [mission, git, wsList] = await Promise.all([
         workspaceSyncService.getMissionState(projectId, { activityLimit: 40, commandStatus: 'pending' }),
         workspaceSyncService.getGitTelemetry(projectId),
+        workspaceSyncService.listWorkspaces().catch(() => null),
       ]);
       setMissionState(mission);
       setGitTelemetry(git);
+      if (wsList?.workspaces) {
+        setRegisteredWorkspaces(wsList.workspaces);
+      }
     } catch {
       // ignore transient offline telemetry failures
     }
@@ -355,6 +373,8 @@ const App: React.FC<AppProps> = ({ authState }) => {
             githubIssueUrl: node.githubIssueUrl || undefined,
           }));
           const remoteEdges: EdgeData[] = remoteCanvas.edges || [];
+          const remoteGroups: NodeGroup[] = Array.isArray(remoteCanvas.groups) ? remoteCanvas.groups : [];
+          setWorkspaceGroups(remoteGroups);
           setWorkspaceProposals(Array.isArray(remoteCanvas.proposals) ? remoteCanvas.proposals : []);
           const localSnapshot = projectRepository.loadProjectSnapshot(projectId);
           const initialChat: ChatMessage[] =
@@ -369,7 +389,7 @@ const App: React.FC<AppProps> = ({ authState }) => {
 
           lastSyncedWorkspaceHashRef.current.set(
             projectId,
-            JSON.stringify({ nodes: remoteNodes, edges: remoteEdges })
+            JSON.stringify({ nodes: remoteNodes, edges: remoteEdges, groups: remoteGroups })
           );
           dispatch({
             type: 'INIT_PROJECT_STATE',
@@ -655,7 +675,7 @@ const App: React.FC<AppProps> = ({ authState }) => {
     );
 
     if (!isAuthenticated && isOnline && isWorkspaceSyncActive) {
-      const hash = JSON.stringify({ nodes, edges });
+      const hash = JSON.stringify({ nodes, edges, groups: workspaceGroups });
       if (lastSyncedWorkspaceHashRef.current.get(currentProjectId) !== hash) {
         if (workspaceSaveTimerRef.current !== null) {
           window.clearTimeout(workspaceSaveTimerRef.current);
@@ -663,7 +683,7 @@ const App: React.FC<AppProps> = ({ authState }) => {
         workspaceSaveTimerRef.current = window.setTimeout(() => {
           workspaceSaveTimerRef.current = null;
           workspaceSyncService
-            .saveCanvas(currentProjectId, nodes, edges)
+            .saveCanvas(currentProjectId, nodes, edges, workspaceGroups)
             .then(() => {
               lastSyncedWorkspaceHashRef.current.set(currentProjectId, hash);
             })
@@ -676,6 +696,7 @@ const App: React.FC<AppProps> = ({ authState }) => {
   }, [
     nodes,
     edges,
+    workspaceGroups,
     chatMessages,
     selectedNodeIds,
     selectedEdgeId,
@@ -732,13 +753,15 @@ const App: React.FC<AppProps> = ({ authState }) => {
           githubIssueUrl: node.githubIssueUrl || undefined,
         }));
         const remoteEdges: EdgeData[] = remoteCanvas.edges || [];
+        const remoteGroups: NodeGroup[] = Array.isArray(remoteCanvas.groups) ? remoteCanvas.groups : [];
         setWorkspaceProposals(Array.isArray(remoteCanvas.proposals) ? remoteCanvas.proposals : []);
         void refreshMissionTelemetry(activeId);
-        const remoteHash = JSON.stringify({ nodes: remoteNodes, edges: remoteEdges });
+        const remoteHash = JSON.stringify({ nodes: remoteNodes, edges: remoteEdges, groups: remoteGroups });
         if (lastSyncedWorkspaceHashRef.current.get(activeId) === remoteHash) {
           return;
         }
         lastSyncedWorkspaceHashRef.current.set(activeId, remoteHash);
+        setWorkspaceGroups(remoteGroups);
         dispatch({
           type: 'INIT_PROJECT_STATE',
           payload: {
@@ -2214,6 +2237,112 @@ const App: React.FC<AppProps> = ({ authState }) => {
     }
   }, [setSelectedNodeIdsInternal, setSelectedEdgeIdInternal]);
 
+  const handleToggleGroupCollapse = useCallback((groupId: string) => {
+    setWorkspaceGroups((prev) =>
+      prev.map((g) => (g.id === groupId ? { ...g, collapsed: !g.collapsed } : g))
+    );
+  }, []);
+
+  const handleCreateGroupFromSelection = useCallback(() => {
+    if (selectedNodeIds.length === 0) {
+      pushToast('info', 'Select nodes first', 'Select one or more nodes to create a collapsible group.');
+      return;
+    }
+    const defaultTitle = `Epic ${workspaceGroupsRef.current.length + 1}`;
+    const entered = window.prompt('Group / Epic title:', defaultTitle);
+    const title = entered?.trim();
+    if (!title) return;
+    const palette = ['#3B82F6', '#10B981', '#8B5CF6', '#F59E0B', '#06B6D4'];
+    const color = palette[workspaceGroupsRef.current.length % palette.length];
+    const groupId = generateId('group');
+    const newGroup: NodeGroup = {
+      id: groupId,
+      title,
+      nodeIds: [...selectedNodeIds],
+      collapsed: false,
+      color,
+    };
+    const memberSet = new Set(selectedNodeIds);
+    setWorkspaceGroups((prev) => [
+      ...prev.map((g) => ({ ...g, nodeIds: g.nodeIds.filter((id) => !memberSet.has(id)) })),
+      newGroup,
+    ]);
+    setNodesInternal((prev) =>
+      prev.map((n) => (memberSet.has(n.id) ? { ...n, groupId } : n))
+    );
+    commitHistory();
+    pushToast('success', 'Group created', `"${title}" groups ${selectedNodeIds.length} node(s).`);
+  }, [selectedNodeIds, setNodesInternal, commitHistory, pushToast]);
+
+  const handleSwitchWorkspace = useCallback(async (workspacePath: string) => {
+    if (!isWorkspaceSyncActive) return;
+    try {
+      const switched = await workspaceSyncService.switchWorkspace({ workspacePath });
+      const mappedProjects: LegacyProject[] = switched.projects.map((p) => ({
+        id: p.id,
+        name: p.name,
+        ownerUsername: p.ownerUsername || 'local',
+        createdAt: p.createdAt,
+        githubRepoUrl: p.githubRepoUrl || '',
+        teamMemberUsernames: p.teamMemberUsernames || [],
+        teamMembers: p.teamMembers || [],
+      }));
+      setProjects(mappedProjects);
+      if (mappedProjects.length > 0) {
+        setCurrentProjectId(mappedProjects[0].id);
+        loadProjectDataRef.current(mappedProjects[0].id);
+      }
+      pushToast('success', 'Workspace switched', workspacePath);
+    } catch (error) {
+      pushToast('error', 'Switch failed', error instanceof Error ? error.message : 'Unable to switch workspace.');
+    }
+  }, [isWorkspaceSyncActive, pushToast]);
+
+  const handleUpdateNodeStatusQuick = useCallback((nodeId: string, nextStatus: NodeStatus) => {
+    setNodesInternal((prev) =>
+      prev.map((n) => (n.id === nodeId ? { ...n, status: nextStatus } : n))
+    );
+    commitHistory();
+  }, [setNodesInternal, commitHistory]);
+
+  const handleJumpToCanvasNode = useCallback((nodeId: string) => {
+    setActiveView('canvas');
+    setSelectedNodeIdsInternal([nodeId]);
+    setSelectedEdgeIdInternal(null);
+    window.setTimeout(() => {
+      canvasRef.current?.focusNode(nodeId);
+    }, 30);
+  }, [setSelectedNodeIdsInternal, setSelectedEdgeIdInternal]);
+
+  // Global V2 shortcuts: Ctrl/Cmd+K Command Palette, F Focus Path, M Minimap
+  useEffect(() => {
+    const onGlobalKey = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setIsCommandPaletteOpen((open) => !open);
+        return;
+      }
+      const target = e.target as HTMLElement | null;
+      const isEditingText =
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable);
+      if (isEditingText || e.metaKey || e.ctrlKey || e.altKey) return;
+
+      if (e.key.toLowerCase() === 'f') {
+        e.preventDefault();
+        setFocusPathMode((prev) => !prev);
+      } else if (e.key.toLowerCase() === 'm') {
+        e.preventDefault();
+        setShowMinimap((prev) => !prev);
+      }
+    };
+    window.addEventListener('keydown', onGlobalKey);
+    return () => window.removeEventListener('keydown', onGlobalKey);
+  }, []);
+
 
   const setNodesFromCanvas = useCallback((updater: React.SetStateAction<NodeData[]>) => {
     if (!currentProjectId) return;
@@ -2333,54 +2462,108 @@ const App: React.FC<AppProps> = ({ authState }) => {
               filteredNodesCount={filteredNodes.length}
               isRightPanelOpen={isRightPanelOpen}
               onToggleRightPanel={toggleRightPanel}
+              onOpenCommandPalette={() => setIsCommandPaletteOpen(true)}
             />
           }
           canvas={
             <main className="flex-1 relative bg-[#0B0C0F] min-w-0 overflow-hidden">
               {currentProjectId ? (
                 <>
+                  {/* Top-left floating view switcher pill */}
+                  <div className="absolute top-4 left-4 z-20 inline-flex items-center gap-0.5 p-1 rounded-xl bg-[#13151C]/92 backdrop-blur-md border border-white/[0.09] shadow-[0_8px_24px_rgba(0,0,0,0.45)]">
+                    {(['canvas', 'waves', 'timeline'] as const).map((view) => (
+                      <button
+                        key={view}
+                        type="button"
+                        onClick={() => setActiveView(view)}
+                        className={`px-3 py-1 rounded-lg text-[11.5px] font-medium capitalize transition-colors ${
+                          activeView === view
+                            ? 'bg-accent/22 text-[#F3F4F6] border border-accent/35'
+                            : 'text-[#8E96A8] hover:text-white border border-transparent'
+                        }`}
+                      >
+                        {view}
+                      </button>
+                    ))}
+                  </div>
+
                   <ProposalReviewBanner
                     proposals={workspaceProposals.filter((p) => p.status === 'pending')}
                     onReview={handleReviewWorkspaceProposal}
                     isBusy={isReviewingProposal}
                   />
-                  <NodePlannerCanvas
-                    ref={canvasRef}
-                    nodes={filteredNodes}
-                    edges={filteredEdges}
-                    setNodes={setNodesFromCanvas}
-                    setEdges={setEdgesFromCanvas}
-                    selectedNodeIds={selectedNodeIds}
-                    setSelectedNodeIds={setSelectedNodeIdsFromCanvas}
-                    selectedEdgeId={selectedEdgeId}
-                    setSelectedEdgeId={setSelectedEdgeIdFromCanvas}
-                    connectingInfo={connectingInfo}
-                    setConnectingInfo={setConnectingInfo}
-                    showGrid={showGrid}
-                    onInteractionEnd={handleInteractionEnd}
-                    onCanvasDoubleClick={createNodeAtPosition}
-                    onCanvasContextMenu={handleOpenContextMenu}
-                    onEdgeContextMenu={handleOpenEdgeContextMenu}
-                    onZoomChange={setZoomPercent}
-                  />
-                  <LeftControlsToolbar
-                    showGrid={showGrid}
-                    zoomPercent={zoomPercent}
-                    onToggleGrid={toggleGrid}
-                    onZoomIn={zoomIn}
-                    onZoomOut={zoomOut}
-                    onResetZoom={resetZoom}
-                    onFitToScreen={fitViewToNodes}
-                    onUndo={handleUndo}
-                    onRedo={handleRedo}
-                    canUndo={currentProjectId ? historyIndex > 0 : false}
-                    canRedo={currentProjectId ? historyIndex < history.length - 1 && history.length > 0 : false}
-                    onAutoLayoutNodes={handleAutoLayoutNodes}
-                    onClearCanvas={handleClearCanvas}
-                    nodesCount={nodes.length}
-                    edgesCount={edges.length}
-                    isWorkspaceSyncActive={isWorkspaceSyncActive}
-                  />
+
+                  <div className={activeView === 'canvas' ? 'w-full h-full' : 'hidden'}>
+                      <NodePlannerCanvas
+                        ref={canvasRef}
+                        nodes={filteredNodes}
+                        edges={filteredEdges}
+                        groups={workspaceGroups}
+                        onToggleGroupCollapse={handleToggleGroupCollapse}
+                        focusPathMode={focusPathMode}
+                        showMinimap={showMinimap}
+                        setNodes={setNodesFromCanvas}
+                        setEdges={setEdgesFromCanvas}
+                        selectedNodeIds={selectedNodeIds}
+                        setSelectedNodeIds={setSelectedNodeIdsFromCanvas}
+                        selectedEdgeId={selectedEdgeId}
+                        setSelectedEdgeId={setSelectedEdgeIdFromCanvas}
+                        connectingInfo={connectingInfo}
+                        setConnectingInfo={setConnectingInfo}
+                        showGrid={showGrid}
+                        onInteractionEnd={handleInteractionEnd}
+                        onCanvasDoubleClick={createNodeAtPosition}
+                        onCanvasContextMenu={handleOpenContextMenu}
+                        onEdgeContextMenu={handleOpenEdgeContextMenu}
+                        onZoomChange={setZoomPercent}
+                      />
+                      <LeftControlsToolbar
+                        showGrid={showGrid}
+                        zoomPercent={zoomPercent}
+                        onToggleGrid={toggleGrid}
+                        onZoomIn={zoomIn}
+                        onZoomOut={zoomOut}
+                        onResetZoom={resetZoom}
+                        onFitToScreen={fitViewToNodes}
+                        onUndo={handleUndo}
+                        onRedo={handleRedo}
+                        canUndo={currentProjectId ? historyIndex > 0 : false}
+                        canRedo={currentProjectId ? historyIndex < history.length - 1 && history.length > 0 : false}
+                        onAutoLayoutNodes={handleAutoLayoutNodes}
+                        onClearCanvas={handleClearCanvas}
+                        nodesCount={nodes.length}
+                        edgesCount={edges.length}
+                        isWorkspaceSyncActive={isWorkspaceSyncActive}
+                        focusPathMode={focusPathMode}
+                        onToggleFocusPath={() => setFocusPathMode((prev) => !prev)}
+                        showMinimap={showMinimap}
+                        onToggleMinimap={() => setShowMinimap((prev) => !prev)}
+                        canGroupSelected={selectedNodeIds.length >= 1}
+                        onGroupSelected={handleCreateGroupFromSelection}
+                      />
+                  </div>
+                  {activeView === 'waves' && (
+                    <WavesBoardView
+                      nodes={filteredNodes}
+                      edges={filteredEdges}
+                      groups={workspaceGroups}
+                      selectedNodeIds={selectedNodeIds}
+                      onUpdateNodeStatus={handleUpdateNodeStatusQuick}
+                      onSelectAndInspect={(nodeId) => handleFocusNodeFromMission(nodeId, true)}
+                      onJumpToCanvas={handleJumpToCanvasNode}
+                      onCopyWavePrompt={(waveNum) => handleCopyWavePrompt(waveNum)}
+                    />
+                  )}
+                  {activeView === 'timeline' && (
+                    <TimelineView
+                      nodes={filteredNodes}
+                      edges={filteredEdges}
+                      groups={workspaceGroups}
+                      selectedNodeIds={selectedNodeIds}
+                      onSelectAndInspect={(nodeId) => handleFocusNodeFromMission(nodeId, true)}
+                      onJumpToCanvas={handleJumpToCanvasNode}
+                    />
+                  )}
                 </>
               ) : (
                 <div className="w-full h-full flex items-center justify-center text-[13px] text-[#646C7E]">
@@ -2558,6 +2741,34 @@ const App: React.FC<AppProps> = ({ authState }) => {
           }
         />
       </div>
+      <CommandPalette
+        isOpen={isCommandPaletteOpen}
+        onClose={() => setIsCommandPaletteOpen(false)}
+        nodes={nodes}
+        projects={projects}
+        currentProjectId={currentProjectId}
+        workspaces={registeredWorkspaces}
+        autopilotState={missionState?.autopilotState || 'running'}
+        focusPathMode={focusPathMode}
+        showMinimap={showMinimap}
+        isWorkspaceSyncActive={isWorkspaceSyncActive}
+        onSelectView={setActiveView}
+        onToggleAutopilot={() =>
+          void handleToggleAutopilot(missionState?.autopilotState === 'paused' ? 'running' : 'paused')
+        }
+        onCheckAllDrift={() => void handleCheckAllDrift()}
+        onCopyWavePrompt={() => handleCopyWavePrompt()}
+        onToggleFocusPath={() => setFocusPathMode((prev) => !prev)}
+        onToggleMinimap={() => setShowMinimap((prev) => !prev)}
+        onCreateNode={manuallyAddNode}
+        onGroupSelected={handleCreateGroupFromSelection}
+        onAutoLayout={handleAutoLayoutNodes}
+        onFitView={fitViewToNodes}
+        onExportMarkdown={handleExportMarkdown}
+        onJumpToNode={handleJumpToCanvasNode}
+        onSwitchProject={handleSwitchProject}
+        onSwitchWorkspace={(wp) => void handleSwitchWorkspace(wp)}
+      />
       <Toast toasts={toasts} onDismiss={dismissToast} />
     </>
   );
