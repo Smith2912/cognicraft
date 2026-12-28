@@ -1,7 +1,38 @@
 import { apiClient, ApiResponse } from './apiClient.js';
 import { API_CONFIG } from './config.js';
 import { generateUuid } from './id.js';
-import { EdgeData, NodeData, PlanProposal, Project } from '../types.js';
+import { AutopilotState, EdgeData, NodeData, NodeDriftInfo, NodeGroup, PlanProposal, Project } from '../types.js';
+
+export interface GitTelemetry {
+  isGitRepo: boolean;
+  repoRoot: string;
+  branch?: string;
+  headSha?: string;
+  dirtyFiles: string[];
+  worktrees: Array<{ path: string; branch?: string; head?: string }>;
+  checkedAt: number;
+}
+
+export interface DriftReportResponse {
+  repoRoot: string;
+  git: GitTelemetry;
+  checkedAt: number;
+  summary: { totalChecked: number; clean: number; drifted: number; missing: number };
+  results: Array<{ nodeId: string; title: string; drift: NodeDriftInfo }>;
+  nodes: NodeData[];
+  updatedAt: number;
+}
+
+export interface RunNodeCheckResponse {
+  ok: boolean;
+  exitCode: number;
+  durationMs: number;
+  timedOut: boolean;
+  stdout: string;
+  stderr: string;
+  node: NodeData;
+  updatedAt: number;
+}
 
 export interface WorkspaceStatus {
   enabled: boolean;
@@ -91,21 +122,27 @@ class WorkspaceSyncService {
     project: WorkspaceProjectSummary;
     nodes: NodeData[];
     edges: EdgeData[];
+    groups: NodeGroup[];
     proposals: PlanProposal[];
+    autopilotState: AutopilotState;
     updatedAt: number;
   }> {
     const response: ApiResponse<{
       project: WorkspaceProjectSummary;
       nodes: NodeData[];
       edges: EdgeData[];
+      groups?: NodeGroup[];
       proposals?: PlanProposal[];
+      autopilotState?: AutopilotState;
       updatedAt: number;
     }> = await apiClient.get(`/api/v1/workspace/projects/${encodeURIComponent(projectId)}/canvas`, {
       _silent: true,
     });
     return {
       ...response.data,
+      groups: Array.isArray(response.data?.groups) ? response.data.groups : [],
       proposals: Array.isArray(response.data?.proposals) ? response.data.proposals : [],
+      autopilotState: response.data?.autopilotState === 'paused' ? 'paused' : 'running',
     };
   }
 
@@ -135,12 +172,51 @@ class WorkspaceSyncService {
     return response.data;
   }
 
-  async saveCanvas(projectId: string, nodes: NodeData[], edges: EdgeData[]): Promise<void> {
+  async saveCanvas(
+    projectId: string,
+    nodes: NodeData[],
+    edges: EdgeData[],
+    groups?: NodeGroup[]
+  ): Promise<void> {
     await apiClient.put(
       `/api/v1/workspace/projects/${encodeURIComponent(projectId)}/canvas`,
-      { nodes, edges, originClientId: this.clientId },
+      { nodes, edges, ...(groups ? { groups } : {}), originClientId: this.clientId },
       { _silent: true }
     );
+  }
+
+  async getGitTelemetry(projectId: string, repoPath?: string): Promise<GitTelemetry> {
+    const qs = repoPath ? `?repoPath=${encodeURIComponent(repoPath)}` : '';
+    const response: ApiResponse<GitTelemetry> = await apiClient.get(
+      `/api/v1/workspace/projects/${encodeURIComponent(projectId)}/git${qs}`,
+      { _silent: true }
+    );
+    return response.data;
+  }
+
+  async checkDrift(
+    projectId: string,
+    options: { nodeId?: string; repoPath?: string } = {}
+  ): Promise<DriftReportResponse> {
+    const response: ApiResponse<DriftReportResponse> = await apiClient.post(
+      `/api/v1/workspace/projects/${encodeURIComponent(projectId)}/drift`,
+      { ...options, originClientId: this.clientId },
+      { _silent: true }
+    );
+    return response.data;
+  }
+
+  async runNodeCheck(
+    projectId: string,
+    nodeId: string,
+    options: { command?: string; repoPath?: string }
+  ): Promise<RunNodeCheckResponse> {
+    const response: ApiResponse<RunNodeCheckResponse> = await apiClient.post(
+      `/api/v1/workspace/projects/${encodeURIComponent(projectId)}/nodes/${encodeURIComponent(nodeId)}/run-check`,
+      { ...options, confirmUserAction: true, originClientId: this.clientId },
+      { _silent: true }
+    );
+    return response.data;
   }
 
   connectWebSocket(onUpdate: (event: WorkspaceUpdateEvent) => void): () => void {

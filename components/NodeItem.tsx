@@ -156,6 +156,22 @@ const NodeItem: React.FC<NodeItemProps> = ({
                     !
                   </span>
                 )}
+                {node.drift?.status === 'drifted' && (
+                  <span
+                    className="font-mono text-[8.5px] font-semibold uppercase px-1.5 py-[1px] rounded bg-amber-500/15 border border-amber-500/35 text-amber-300 flex-shrink-0"
+                    title={`${node.drift.summary || 'Linked files drifted'}${node.drift.changedFiles?.length ? `\n${node.drift.changedFiles.join('\n')}` : ''}`}
+                  >
+                    DRIFT
+                  </span>
+                )}
+                {node.drift?.status === 'missing' && (
+                  <span
+                    className="font-mono text-[8.5px] font-semibold uppercase px-1.5 py-[1px] rounded bg-rose-500/15 border border-rose-500/35 text-rose-300 flex-shrink-0"
+                    title={`${node.drift.summary || 'Linked files missing'}${node.drift.missingFiles?.length ? `\n${node.drift.missingFiles.join('\n')}` : ''}`}
+                  >
+                    MISSING
+                  </span>
+                )}
                 {isValidGitHubIssueUrl && (
                   <a
                     href={node.githubIssueUrl}

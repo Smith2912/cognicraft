@@ -41,6 +41,7 @@ export interface WorkspaceRuntimeLocalDocument {
   updatedAt: number;
   claims: Record<string, Record<string, WorkspaceTaskClaim>>;
   autopilotStates: Record<string, WorkspaceAutopilotState>;
+  drifts?: Record<string, Record<string, WorkspaceNodeDriftInfo>>;
 }
 
 export interface WorkspaceTaskClaim {
@@ -258,11 +259,13 @@ const atomicWriteText = (filePath: string, content: string): void => {
 const readRuntimeLocal = (storePath: string): WorkspaceRuntimeLocalDocument => {
   const runtimePath = getRuntimeLocalPath(storePath);
   if (!fs.existsSync(runtimePath)) {
-    return { version: 1, updatedAt: Date.now(), claims: {}, autopilotStates: {} };
+    return { version: 1, updatedAt: Date.now(), claims: {}, autopilotStates: {}, drifts: {} };
   }
   try {
     const raw = fs.readFileSync(runtimePath, 'utf8');
-    if (!raw.trim()) return { version: 1, updatedAt: Date.now(), claims: {}, autopilotStates: {} };
+    if (!raw.trim()) {
+      return { version: 1, updatedAt: Date.now(), claims: {}, autopilotStates: {}, drifts: {} };
+    }
     const parsed = JSON.parse(raw) as Partial<WorkspaceRuntimeLocalDocument>;
     return {
       version: 1,
@@ -272,9 +275,10 @@ const readRuntimeLocal = (storePath: string): WorkspaceRuntimeLocalDocument => {
         parsed.autopilotStates && typeof parsed.autopilotStates === 'object'
           ? parsed.autopilotStates
           : {},
+      drifts: parsed.drifts && typeof parsed.drifts === 'object' ? parsed.drifts : {},
     };
   } catch {
-    return { version: 1, updatedAt: Date.now(), claims: {}, autopilotStates: {} };
+    return { version: 1, updatedAt: Date.now(), claims: {}, autopilotStates: {}, drifts: {} };
   }
 };
 
@@ -438,11 +442,17 @@ const readRaw = (): { raw: string; combinedHash: string; doc: WorkspaceStoreDocu
         updatedAt: typeof parsed.updatedAt === 'number' ? parsed.updatedAt : Date.now(),
         projects: parsed.projects.map((p) => {
           const projectClaims = runtime?.claims?.[p.id];
+          const projectDrifts = runtime?.drifts?.[p.id];
           const runtimeAutopilot = runtime?.autopilotStates?.[p.id];
           const nodes = (Array.isArray(p.nodes) ? p.nodes : []).map((node) => {
             const localClaim = projectClaims?.[node.id];
-            if (localClaim) {
-              return { ...node, claim: localClaim };
+            const localDrift = projectDrifts?.[node.id];
+            if (localClaim || localDrift) {
+              return {
+                ...node,
+                ...(localClaim ? { claim: localClaim } : {}),
+                ...(localDrift ? { drift: localDrift } : {}),
+              };
             }
             return node;
           });
@@ -482,6 +492,7 @@ const writeDoc = (doc: WorkspaceStoreDocument): WorkspaceStoreDocument => {
       updatedAt: now,
       claims: {},
       autopilotStates: {},
+      drifts: {},
     };
 
     const cleanProjects = doc.projects
@@ -489,6 +500,7 @@ const writeDoc = (doc: WorkspaceStoreDocument): WorkspaceStoreDocument => {
       .sort(compareById)
       .map((project) => {
         const projectClaims: Record<string, WorkspaceTaskClaim> = {};
+        const projectDrifts: Record<string, WorkspaceNodeDriftInfo> = {};
         const cleanNodes = project.nodes
           .slice()
           .sort(compareById)
@@ -496,11 +508,18 @@ const writeDoc = (doc: WorkspaceStoreDocument): WorkspaceStoreDocument => {
             if (node.claim) {
               projectClaims[node.id] = node.claim;
             }
-            const { claim: _ignoredClaim, ...cleanNode } = node;
+            if (node.drift) {
+              projectDrifts[node.id] = node.drift;
+            }
+            const { claim: _ignoredClaim, drift: _ignoredDrift, ...cleanNode } = node;
             return cleanNode as WorkspaceNode;
           });
         if (Object.keys(projectClaims).length > 0) {
           runtimeDoc.claims[project.id] = projectClaims;
+        }
+        if (Object.keys(projectDrifts).length > 0) {
+          if (!runtimeDoc.drifts) runtimeDoc.drifts = {};
+          runtimeDoc.drifts[project.id] = projectDrifts;
         }
         runtimeDoc.autopilotStates[project.id] =
           project.autopilotState === 'paused' ? 'paused' : 'running';
@@ -987,6 +1006,49 @@ export const workspaceStore = {
       project.updatedAt = Date.now();
       writeDoc(doc);
       return { project: summarize(project, getWorkspaceRootFromStorePath(getStorePath())), updatedAt: doc.updatedAt };
+    });
+  },
+
+  applyDriftResults(
+    projectId: string,
+    results: Array<{ nodeId: string; drift: WorkspaceNodeDriftInfo }>
+  ): { nodes: WorkspaceNode[]; updatedAt: number } | null {
+    return withStoreLock(() => {
+      const { doc } = readRaw();
+      const project = doc.projects.find((p) => p.id === projectId);
+      if (!project) return null;
+      const driftMap = new Map(results.map((r) => [r.nodeId, r.drift]));
+      let changed = false;
+      for (const node of project.nodes) {
+        const nextDrift = driftMap.get(node.id);
+        if (nextDrift) {
+          node.drift = nextDrift;
+          changed = true;
+        }
+      }
+      if (changed) {
+        project.updatedAt = Date.now();
+        writeDoc(doc);
+      }
+      return { nodes: project.nodes, updatedAt: doc.updatedAt };
+    });
+  },
+
+  applyVerificationResult(
+    projectId: string,
+    nodeId: string,
+    verification: WorkspaceVerificationRecord
+  ): { node: WorkspaceNode; updatedAt: number } | null {
+    return withStoreLock(() => {
+      const { doc } = readRaw();
+      const project = doc.projects.find((p) => p.id === projectId);
+      if (!project) return null;
+      const node = project.nodes.find((n) => n.id === nodeId);
+      if (!node) return null;
+      node.verification = verification;
+      project.updatedAt = Date.now();
+      writeDoc(doc);
+      return { node, updatedAt: doc.updatedAt };
     });
   },
 

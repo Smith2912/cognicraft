@@ -1013,6 +1013,52 @@ export const createCogniCraftMcpServer = (
     }
   );
 
+  // --- Repo Grounding & Passive Drift Tools (2) ---
+  server.registerTool(
+    'scan_codebase',
+    {
+      title: 'Scan Codebase & Ground Plan',
+      description: 'Passively inspect a repository (stack, scripts, modules, routes, git branch/worktrees/dirty files) and optionally queue a grounded plan proposal with linkedFiles.',
+      inputSchema: {
+        repoPath: z.string().optional().describe('Repository directory to scan (defaults to workspacePath or cwd).'),
+        projectId: z.string().optional().describe('Optional project ID for activity logging and autoPropose.'),
+        autoPropose: z.boolean().optional().describe('If true with projectId, queue a pending proposal from discovered stack/modules/routes.'),
+        proposedBy: z.string().optional(),
+        workspacePath: workspacePathSchema,
+      },
+    },
+    async ({ repoPath, projectId, autoPropose, proposedBy, workspacePath }) => {
+      try {
+        return jsonResult(
+          getStore(workspacePath).scanCodebase({ repoPath, projectId, autoPropose, proposedBy })
+        );
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
+
+  server.registerTool(
+    'check_drift',
+    {
+      title: 'Check Passive Plan-vs-Code Drift',
+      description: 'Read-only check comparing node linkedFiles / verification.filesTouched against filesystem existence, git dirty files, and mtime after verifiedAt. Updates ephemeral drift status without executing shell commands.',
+      inputSchema: {
+        projectId: z.string().min(1),
+        nodeId: z.string().optional().describe('Optional single node ID to check; omit to check all grounded nodes.'),
+        repoPath: z.string().optional().describe('Repository root directory override.'),
+        workspacePath: workspacePathSchema,
+      },
+    },
+    async ({ projectId, nodeId, repoPath, workspacePath }) => {
+      try {
+        return jsonResult(getStore(workspacePath).checkDrift(projectId, { nodeId, repoPath }));
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
+
   // --- MCP Resources (5) ---
   server.registerResource(
     'projects',

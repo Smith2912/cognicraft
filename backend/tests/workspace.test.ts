@@ -250,4 +250,110 @@ describe('local workspace sync routes', () => {
     expect(missionRes.body.commands).toHaveLength(1);
     expect(missionRes.body.recentActivity.length).toBeGreaterThanOrEqual(3);
   });
+
+  it('exposes git telemetry, passive drift checks split into runtime.local.json, and explicit confirmUserAction run-check', async () => {
+    const app = createApp();
+    const repoDir = path.join(tmpDir, 'drift-repo');
+    fs.mkdirSync(path.join(repoDir, 'src'), { recursive: true });
+    const targetFile = path.join(repoDir, 'src', 'feature.ts');
+    fs.writeFileSync(targetFile, 'export const ok = true;\n', 'utf8');
+
+    await request(app)
+      .post('/api/v1/workspace/workspaces/switch')
+      .send({ workspacePath: repoDir });
+    const created = await request(app)
+      .post('/api/v1/workspace/projects')
+      .send({ name: 'Drift API Test' });
+    const projectId = created.body.project.id;
+
+    const futureVerifiedAt = Date.now() + 5_000;
+    await request(app)
+      .put(`/api/v1/workspace/projects/${projectId}/canvas`)
+      .send({
+        nodes: [
+          {
+            id: 'n-feature',
+            x: 40,
+            y: 40,
+            title: 'Feature Module',
+            description: 'Tracked file',
+            status: 'In Progress',
+            linkedFiles: ['src/feature.ts'],
+            verification: {
+              status: 'passed',
+              summary: 'Baseline',
+              verifiedAt: futureVerifiedAt,
+            },
+          },
+        ],
+        edges: [],
+      });
+
+    // Git telemetry (non-git temp directory returns graceful isGitRepo: false)
+    const gitRes = await request(app).get(`/api/v1/workspace/projects/${projectId}/git`);
+    expect(gitRes.status).toBe(200);
+    expect(gitRes.body.isGitRepo).toBe(false);
+    expect(gitRes.body.repoRoot).toBe(path.resolve(repoDir));
+
+    // Clean check
+    const cleanRes = await request(app)
+      .post(`/api/v1/workspace/projects/${projectId}/drift`)
+      .send({ nodeId: 'n-feature' });
+    expect(cleanRes.status).toBe(200);
+    expect(cleanRes.body.summary.clean).toBe(1);
+
+    // Touch file past verifiedAt -> drifted (and verify split into runtime.local.json)
+    const futureTime = new Date(Date.now() + 60_000);
+    fs.utimesSync(targetFile, futureTime, futureTime);
+    const driftedRes = await request(app)
+      .post(`/api/v1/workspace/projects/${projectId}/drift`)
+      .send({ nodeId: 'n-feature' });
+    expect(driftedRes.status).toBe(200);
+    expect(driftedRes.body.summary.drifted).toBe(1);
+
+    const planJson = JSON.parse(fs.readFileSync(path.join(repoDir, '.cognicraft', 'plan.json'), 'utf8'));
+    const runtimeJson = JSON.parse(
+      fs.readFileSync(path.join(repoDir, '.cognicraft', 'runtime.local.json'), 'utf8')
+    );
+    expect(planJson.projects[0].nodes[0].drift).toBeUndefined();
+    expect(runtimeJson.drifts[projectId]['n-feature'].status).toBe('drifted');
+
+    // Delete file -> missing
+    fs.unlinkSync(targetFile);
+    const missingRes = await request(app)
+      .post(`/api/v1/workspace/projects/${projectId}/drift`)
+      .send({ nodeId: 'n-feature' });
+    expect(missingRes.status).toBe(200);
+    expect(missingRes.body.summary.missing).toBe(1);
+
+    // Run check requires confirmUserAction: true
+    const rejectedCheck = await request(app)
+      .post(`/api/v1/workspace/projects/${projectId}/nodes/n-feature/run-check`)
+      .send({ command: 'node -e "console.log(123)"' });
+    expect(rejectedCheck.status).toBe(400);
+
+    // Passing explicit run-check
+    const passCheck = await request(app)
+      .post(`/api/v1/workspace/projects/${projectId}/nodes/n-feature/run-check`)
+      .send({
+        command: 'node -e "console.log(123)"',
+        confirmUserAction: true,
+      });
+    expect(passCheck.status).toBe(200);
+    expect(passCheck.body.ok).toBe(true);
+    expect(passCheck.body.stdout).toContain('123');
+    expect(passCheck.body.node.verification.status).toBe('passed');
+
+    // Failing explicit run-check
+    const failCheck = await request(app)
+      .post(`/api/v1/workspace/projects/${projectId}/nodes/n-feature/run-check`)
+      .send({
+        command: 'node -e "process.exit(1)"',
+        confirmUserAction: true,
+      });
+    expect(failCheck.status).toBe(200);
+    expect(failCheck.body.ok).toBe(false);
+    expect(failCheck.body.exitCode).toBe(1);
+    expect(failCheck.body.node.verification.status).toBe('failed');
+  });
 });

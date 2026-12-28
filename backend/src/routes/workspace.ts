@@ -2,6 +2,11 @@ import path from 'node:path';
 import express from 'express';
 import { isLocalAddress } from '../middleware/openclawAuth.js';
 import { withIndexDb } from '../services/indexDb.js';
+import {
+  checkProjectDrift,
+  getGitTelemetry,
+  runVerificationCommand,
+} from '../services/repoGrounder.js';
 import { isLocalWorkspaceEnabled, workspaceStore } from '../services/workspaceStore.js';
 import { broadcastWorkspaceUpdate } from '../services/workspaceHub.js';
 
@@ -322,6 +327,161 @@ router.post('/projects/:projectId/activity', (req, res) => {
   });
 
   return res.status(201).json({ event });
+});
+
+const resolveTargetRepo = (projectWorkspacePath: string | undefined, override?: unknown): string => {
+  if (typeof override === 'string' && override.trim()) {
+    return path.resolve(override.trim());
+  }
+  if (projectWorkspacePath && projectWorkspacePath.trim()) {
+    return path.resolve(projectWorkspacePath.trim());
+  }
+  const storePath = workspaceStore.getStorePath();
+  if (path.basename(storePath) === 'plan.json' && path.basename(path.dirname(storePath)) === '.cognicraft') {
+    return path.dirname(path.dirname(storePath));
+  }
+  return process.cwd();
+};
+
+router.get('/projects/:projectId/git', (req, res) => {
+  const project = workspaceStore.getProject(req.params.projectId);
+  if (!project) {
+    return res.status(404).json({ error: 'Not Found', message: 'Project not found' });
+  }
+  const targetRepo = resolveTargetRepo(project.workspacePath, req.query.repoPath);
+  return res.json(getGitTelemetry(targetRepo));
+});
+
+router.post('/projects/:projectId/drift', (req, res) => {
+  const { projectId } = req.params;
+  const project = workspaceStore.getProject(projectId);
+  if (!project) {
+    return res.status(404).json({ error: 'Not Found', message: 'Project not found' });
+  }
+  const { nodeId, repoPath, originClientId } = req.body || {};
+  const targetRepo = resolveTargetRepo(project.workspacePath, repoPath);
+  const report = checkProjectDrift(project.nodes, targetRepo, {
+    nodeId: typeof nodeId === 'string' && nodeId.trim() ? nodeId.trim() : undefined,
+  });
+
+  const saved = workspaceStore.applyDriftResults(
+    projectId,
+    report.results.map((r) => ({ nodeId: r.nodeId, drift: r.drift }))
+  );
+  if (!saved) {
+    return res.status(404).json({ error: 'Not Found', message: 'Project not found' });
+  }
+
+  withIndexDb((db) =>
+    db.logActivity({
+      projectId,
+      type: 'drift_checked',
+      actor: 'studio-ui',
+      nodeId: typeof nodeId === 'string' && nodeId.trim() ? nodeId.trim() : undefined,
+      message: `Checked drift on ${report.summary.totalChecked} node(s): ${report.summary.clean} clean, ${report.summary.drifted} drifted, ${report.summary.missing} missing`,
+      metadata: report.summary,
+    })
+  );
+
+  broadcastWorkspaceUpdate({
+    updatedAt: saved.updatedAt,
+    projectIds: [projectId],
+    originClientId: typeof originClientId === 'string' ? originClientId : undefined,
+  });
+
+  return res.json({
+    ...report,
+    nodes: saved.nodes,
+    updatedAt: saved.updatedAt,
+  });
+});
+
+router.post('/projects/:projectId/nodes/:nodeId/run-check', (req, res) => {
+  const { projectId, nodeId } = req.params;
+  const { command, repoPath, confirmUserAction, originClientId } = req.body || {};
+
+  if (confirmUserAction !== true) {
+    return res.status(400).json({
+      error: 'Bad Request',
+      message: 'Explicit user confirmation (confirmUserAction: true) is required to run a check command.',
+    });
+  }
+
+  const project = workspaceStore.getProject(projectId);
+  if (!project) {
+    return res.status(404).json({ error: 'Not Found', message: 'Project not found' });
+  }
+  const node = project.nodes.find((n) => n.id === nodeId);
+  if (!node) {
+    return res.status(404).json({ error: 'Not Found', message: 'Node not found' });
+  }
+
+  const cmd =
+    typeof command === 'string' && command.trim()
+      ? command.trim()
+      : node.verification?.command?.trim() || '';
+  if (!cmd) {
+    return res.status(400).json({ error: 'Bad Request', message: 'Verification command is required' });
+  }
+  if (cmd.length > 300 || /[\r\n]/.test(cmd)) {
+    return res.status(400).json({
+      error: 'Bad Request',
+      message: 'Verification command must be a single line up to 300 characters',
+    });
+  }
+
+  const targetRepo = resolveTargetRepo(project.workspacePath, repoPath);
+  try {
+    const execResult = runVerificationCommand(targetRepo, cmd);
+    const summary = execResult.timedOut
+      ? `Command timed out after ${execResult.durationMs}ms`
+      : execResult.ok
+      ? `Passed in ${execResult.durationMs}ms (exit 0)`
+      : `Failed in ${execResult.durationMs}ms (exit ${execResult.exitCode})`;
+
+    const verification = {
+      status: execResult.ok ? ('passed' as const) : ('failed' as const),
+      command: cmd,
+      summary,
+      verifiedBy: 'studio-run-check',
+      verifiedAt: Date.now(),
+      filesTouched:
+        node.verification?.filesTouched && node.verification.filesTouched.length > 0
+          ? node.verification.filesTouched
+          : node.linkedFiles || [],
+    };
+
+    const saved = workspaceStore.applyVerificationResult(projectId, nodeId, verification);
+    if (!saved) {
+      return res.status(404).json({ error: 'Not Found', message: 'Project or node not found' });
+    }
+
+    withIndexDb((db) =>
+      db.logActivity({
+        projectId,
+        type: 'task_verified',
+        actor: 'studio-run-check',
+        nodeId,
+        message: `Run Check ${verification.status.toUpperCase()} for "${node.title}": ${summary}`,
+        metadata: { status: verification.status, command: cmd, exitCode: execResult.exitCode },
+      })
+    );
+
+    broadcastWorkspaceUpdate({
+      updatedAt: saved.updatedAt,
+      projectIds: [projectId],
+      originClientId: typeof originClientId === 'string' ? originClientId : undefined,
+    });
+
+    return res.json({
+      ...execResult,
+      node: saved.node,
+      updatedAt: saved.updatedAt,
+    });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : 'Failed to run verification command';
+    return res.status(400).json({ error: 'Bad Request', message });
+  }
 });
 
 router.get('/projects/:projectId/proposals', (req, res) => {

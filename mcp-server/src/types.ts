@@ -169,6 +169,7 @@ export interface RuntimeLocalDocument {
   updatedAt: number;
   claims: Record<string, Record<string, TaskClaim>>;
   autopilotStates: Record<string, AutopilotState>;
+  drifts?: Record<string, Record<string, NodeDriftInfo>>;
 }
 
 export interface StoreDocument {

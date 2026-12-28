@@ -6,6 +6,12 @@ import { autoLayoutNodes, recomputeEdgeHandles } from './layout.js';
 import { generatePlanMarkdown, parseMarkdownToGraph } from './markdown.js';
 import { resolveIndexDbPath, withIndexDb } from './indexDb.js';
 import {
+  CodebaseScanResult,
+  ProjectDriftReport,
+  checkProjectDrift,
+  scanCodebase as runCodebaseScan,
+} from './repoGrounder.js';
+import {
   AcceptanceCriterion,
   ActivityEvent,
   AutopilotState,
@@ -15,6 +21,7 @@ import {
   NODE_HEIGHT,
   NODE_WIDTH,
   NodeData,
+  NodeDriftInfo,
   NodeGroup,
   NodeStatus,
   PlanProposal,
@@ -73,6 +80,7 @@ const emptyRuntimeDoc = (): RuntimeLocalDocument => ({
   updatedAt: Date.now(),
   claims: {},
   autopilotStates: {},
+  drifts: {},
 });
 
 const ensureRepoGitignore = (storePath: string): void => {
@@ -520,6 +528,7 @@ export class CogniCraftStore {
           parsed.autopilotStates && typeof parsed.autopilotStates === 'object'
             ? parsed.autopilotStates
             : {},
+        drifts: parsed.drifts && typeof parsed.drifts === 'object' ? parsed.drifts : {},
       };
     } catch {
       return emptyRuntimeDoc();
@@ -588,12 +597,18 @@ export class CogniCraftStore {
       updatedAt: typeof parsed.updatedAt === 'number' ? parsed.updatedAt : Date.now(),
       projects: parsed.projects.map((p) => {
         const projectClaims = runtime?.claims?.[p.id];
+        const projectDrifts = runtime?.drifts?.[p.id];
         const runtimeAutopilot = runtime?.autopilotStates?.[p.id];
         const nodes = (Array.isArray(p.nodes) ? p.nodes : []).map((node) => {
           if (runtime) {
             const localClaim = projectClaims?.[node.id];
-            if (localClaim) {
-              return { ...node, claim: localClaim };
+            const localDrift = projectDrifts?.[node.id];
+            if (localClaim || localDrift) {
+              return {
+                ...node,
+                ...(localClaim ? { claim: localClaim } : {}),
+                ...(localDrift ? { drift: localDrift } : {}),
+              };
             }
           }
           return node;
@@ -627,6 +642,7 @@ export class CogniCraftStore {
         updatedAt: now,
         claims: {},
         autopilotStates: {},
+        drifts: {},
       };
 
       const cleanProjects = doc.projects
@@ -634,6 +650,7 @@ export class CogniCraftStore {
         .sort(compareById)
         .map((project) => {
           const projectClaims: Record<string, TaskClaim> = {};
+          const projectDrifts: Record<string, NodeDriftInfo> = {};
           const cleanNodes = project.nodes
             .slice()
             .sort(compareById)
@@ -641,12 +658,18 @@ export class CogniCraftStore {
               if (node.claim) {
                 projectClaims[node.id] = node.claim;
               }
-              const { claim: _ignoredClaim, ...cleanNode } = node;
+              if (node.drift) {
+                projectDrifts[node.id] = node.drift;
+              }
+              const { claim: _ignoredClaim, drift: _ignoredDrift, ...cleanNode } = node;
               return cleanNode as NodeData;
             });
 
           if (Object.keys(projectClaims).length > 0) {
             runtimeDoc.claims[project.id] = projectClaims;
+          }
+          if (Object.keys(projectDrifts).length > 0) {
+            runtimeDoc.drifts![project.id] = projectDrifts;
           }
           runtimeDoc.autopilotStates[project.id] =
             project.autopilotState === 'paused' ? 'paused' : 'running';
@@ -2083,6 +2106,105 @@ export class CogniCraftStore {
         metadata: { groupId },
       });
       return { deleted: true, groupId };
+    });
+  }
+
+  // --- V2 M2: Smart Repo Grounder & Passive Drift Engine ---
+
+  public scanCodebase(input: {
+    repoPath?: string;
+    projectId?: string;
+    autoPropose?: boolean;
+    proposedBy?: string;
+  } = {}): CodebaseScanResult & { proposal?: PlanProposal } {
+    const targetRepo = path.resolve(input.repoPath?.trim() || this.workspacePath || process.cwd());
+    const scan = runCodebaseScan(targetRepo);
+
+    if (input.projectId) {
+      const doc = this.read();
+      this.findProjectOrThrow(doc, input.projectId);
+      this.recordActivity({
+        projectId: input.projectId,
+        type: 'codebase_scanned',
+        actor: input.proposedBy?.trim() || 'agent',
+        message: `Scanned ${scan.scannedFileCount} file(s) in ${path.basename(scan.repoRoot)} (${scan.stack.join(', ') || 'unknown stack'})`,
+        metadata: {
+          repoRoot: scan.repoRoot,
+          modules: scan.modules.length,
+          routes: scan.routes.length,
+        },
+      });
+
+      if (input.autoPropose && scan.suggestedNodes.length > 0) {
+        const operations: BulkOperation[] = scan.suggestedNodes.map((n) => ({
+          type: 'CREATE_NODE',
+          ref: n.ref,
+          title: n.title,
+          description: n.description,
+          tags: n.tags,
+          iconId: n.iconId,
+          linkedFiles: n.linkedFiles,
+          status: NodeStatus.ToDo,
+        }));
+        const stackNode = scan.suggestedNodes.find((n) => n.ref === 'stack');
+        if (stackNode) {
+          for (const candidate of scan.suggestedNodes) {
+            if (candidate.ref !== 'stack') {
+              operations.push({
+                type: 'CREATE_EDGE',
+                sourceRef: 'stack',
+                targetRef: candidate.ref,
+              });
+            }
+          }
+        }
+        const proposed = this.proposePlan(input.projectId, {
+          title: `Codebase Grounding: ${path.basename(scan.repoRoot)}`,
+          summary: `Auto-generated from ${scan.scannedFileCount} scanned files (${scan.stack.join(', ') || 'generic repo'}).`,
+          proposedBy: input.proposedBy?.trim() || 'repo-grounder',
+          operations,
+          autoLayout: true,
+        });
+        return { ...scan, proposal: proposed.proposal };
+      }
+    }
+
+    return scan;
+  }
+
+  public checkDrift(
+    projectId: string,
+    input: { nodeId?: string; repoPath?: string } = {}
+  ): ProjectDriftReport {
+    return this.withStoreLock(() => {
+      const doc = this.read();
+      const project = this.findProjectOrThrow(doc, projectId);
+      const targetRepo = path.resolve(
+        input.repoPath?.trim() || this.workspacePath || project.workspacePath || process.cwd()
+      );
+      const report = checkProjectDrift(project.nodes, targetRepo, { nodeId: input.nodeId });
+      const driftMap = new Map(report.results.map((r) => [r.nodeId, r.drift]));
+      let changed = false;
+      for (const node of project.nodes) {
+        const nextDrift = driftMap.get(node.id);
+        if (nextDrift) {
+          node.drift = nextDrift;
+          changed = true;
+        }
+      }
+      if (changed) {
+        project.updatedAt = report.checkedAt;
+        this.write(doc);
+      }
+      this.recordActivity({
+        projectId,
+        type: 'drift_checked',
+        actor: 'repo-grounder',
+        nodeId: input.nodeId,
+        message: `Checked drift on ${report.summary.totalChecked} node(s): ${report.summary.clean} clean, ${report.summary.drifted} drifted, ${report.summary.missing} missing`,
+        metadata: report.summary,
+      });
+      return report;
     });
   }
 

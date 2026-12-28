@@ -39,15 +39,16 @@ describe('cognicraft-mcp server', () => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  it('exposes all 33 tools and 5 resources/templates', async () => {
+  it('exposes all 35 tools and 5 resources/templates', async () => {
     const toolsResult = await client.listTools();
     const names = toolsResult.tools.map((t) => t.name).sort();
-    expect(names).toHaveLength(33);
+    expect(names).toHaveLength(35);
     expect(names).toEqual(
       [
         'ack_command',
         'auto_layout',
         'bulk_apply',
+        'check_drift',
         'claim_task',
         'complete_task',
         'create_edge',
@@ -73,6 +74,7 @@ describe('cognicraft-mcp server', () => {
         'propose_plan',
         'release_task',
         'review_proposal',
+        'scan_codebase',
         'search_nodes',
         'update_group',
         'update_node',
@@ -739,5 +741,111 @@ describe('cognicraft-mcp server', () => {
     );
     expect(afterCanvas.groups).toHaveLength(0);
     expect(afterCanvas.nodes.every((n: any) => !n.groupId)).toBe(true);
+  });
+
+  it('scans a codebase with autoPropose and detects clean -> drifted -> missing while keeping drift in runtime.local.json', async () => {
+    const repoDir = path.join(tmpDir, 'grounder-repo');
+    fs.mkdirSync(path.join(repoDir, 'src', 'routes'), { recursive: true });
+    fs.writeFileSync(
+      path.join(repoDir, 'package.json'),
+      JSON.stringify({
+        name: 'fixture-app',
+        scripts: { test: 'vitest run' },
+        dependencies: { express: '^5.0.0', react: '^19.0.0' },
+        devDependencies: { typescript: '^5.7.0', vitest: '^3.0.0' },
+      }),
+      'utf8'
+    );
+    const routeFile = path.join(repoDir, 'src', 'routes', 'items.ts');
+    fs.writeFileSync(
+      routeFile,
+      `import express from 'express';\nconst router = express.Router();\nrouter.get('/items', (_req, res) => res.json([]));\n`,
+      'utf8'
+    );
+
+    const project = parseToolJson(
+      await client.callTool({
+        name: 'create_project',
+        arguments: { name: 'Grounded Repo', workspacePath: repoDir },
+      })
+    );
+
+    const scanRes = parseToolJson(
+      await client.callTool({
+        name: 'scan_codebase',
+        arguments: {
+          projectId: project.id,
+          repoPath: repoDir,
+          autoPropose: true,
+          workspacePath: repoDir,
+        },
+      })
+    );
+    expect(scanRes.stack).toContain('Express');
+    expect(scanRes.stack).toContain('React');
+    expect(scanRes.routes).toEqual([{ method: 'GET', path: '/items', file: 'src/routes/items.ts' }]);
+    expect(scanRes.proposal).toBeTruthy();
+    expect(scanRes.proposal.status).toBe('pending');
+
+    const trackedNode = parseToolJson(
+      await client.callTool({
+        name: 'create_node',
+        arguments: {
+          projectId: project.id,
+          title: 'Items Route',
+          linkedFiles: ['src/routes/items.ts'],
+          verification: {
+            status: 'passed',
+            summary: 'Verified initially',
+            verifiedAt: Date.now() + 5_000,
+          },
+          workspacePath: repoDir,
+        },
+      })
+    );
+
+    // Initially clean (verifiedAt is ahead of file mtime)
+    const cleanReport = parseToolJson(
+      await client.callTool({
+        name: 'check_drift',
+        arguments: { projectId: project.id, nodeId: trackedNode.id, workspacePath: repoDir },
+      })
+    );
+    expect(cleanReport.summary.clean).toBe(1);
+    expect(cleanReport.results[0].drift.status).toBe('clean');
+
+    // Touch file with mtime newer than verifiedAt -> drifted
+    const futureTime = new Date(Date.now() + 60_000);
+    fs.utimesSync(routeFile, futureTime, futureTime);
+    const driftedReport = parseToolJson(
+      await client.callTool({
+        name: 'check_drift',
+        arguments: { projectId: project.id, nodeId: trackedNode.id, workspacePath: repoDir },
+      })
+    );
+    expect(driftedReport.summary.drifted).toBe(1);
+    expect(driftedReport.results[0].drift.status).toBe('drifted');
+    expect(driftedReport.results[0].drift.changedFiles).toEqual(['src/routes/items.ts']);
+
+    // Verify drift is stored in runtime.local.json and NEVER inside plan.json
+    const planJson = JSON.parse(
+      fs.readFileSync(path.join(repoDir, '.cognicraft', 'plan.json'), 'utf8')
+    );
+    const runtimeJson = JSON.parse(
+      fs.readFileSync(path.join(repoDir, '.cognicraft', 'runtime.local.json'), 'utf8')
+    );
+    expect(planJson.projects[0].nodes.every((n: any) => n.drift === undefined)).toBe(true);
+    expect(runtimeJson.drifts[project.id][trackedNode.id].status).toBe('drifted');
+
+    // Delete linked file -> missing
+    fs.unlinkSync(routeFile);
+    const missingReport = parseToolJson(
+      await client.callTool({
+        name: 'check_drift',
+        arguments: { projectId: project.id, nodeId: trackedNode.id, workspacePath: repoDir },
+      })
+    );
+    expect(missingReport.summary.missing).toBe(1);
+    expect(missingReport.results[0].drift.status).toBe('missing');
   });
 });

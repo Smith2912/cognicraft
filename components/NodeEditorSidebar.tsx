@@ -13,6 +13,12 @@ interface NodeEditorSidebarProps {
   onAddSubtaskNode: (parentNodeId: string, subtaskTitle: string) => void;
   onAddSubtaskNodes?: (parentNodeId: string, subtaskTitles: string[]) => void;
   currentProjectGitHubRepoUrl?: string;
+  isWorkspaceSyncActive?: boolean;
+  onCheckNodeDrift?: (nodeId: string) => Promise<void>;
+  onRunNodeCheck?: (
+    nodeId: string,
+    command: string
+  ) => Promise<{ ok: boolean; exitCode: number; durationMs: number; stdout: string; stderr: string } | null>;
 }
 
 const PRESET_TAG_GROUPS: Array<{ label: string; tags: string[] }> = [
@@ -28,6 +34,9 @@ const NodeEditorSidebar = ({
   onAddSubtaskNode,
   onAddSubtaskNodes,
   currentProjectGitHubRepoUrl,
+  isWorkspaceSyncActive = false,
+  onCheckNodeDrift,
+  onRunNodeCheck,
 }: NodeEditorSidebarProps): React.JSX.Element | null => {
   const [title, setTitle] = useState('');
   const [description, setDescription] = useState('');
@@ -39,6 +48,17 @@ const NodeEditorSidebar = ({
   const [showPresets, setShowPresets] = useState(false);
   const [showAgentDetails, setShowAgentDetails] = useState(false);
   const [newCriterionInput, setNewCriterionInput] = useState('');
+  const [newLinkedFileInput, setNewLinkedFileInput] = useState('');
+  const [verifyCommandInput, setVerifyCommandInput] = useState('');
+  const [isCheckingDrift, setIsCheckingDrift] = useState(false);
+  const [isRunningCheck, setIsRunningCheck] = useState(false);
+  const [lastCheckOutput, setLastCheckOutput] = useState<{
+    ok: boolean;
+    exitCode: number;
+    durationMs: number;
+    stdout: string;
+    stderr: string;
+  } | null>(null);
   const [isLoadingDescription, setIsLoadingDescription] = useState(false);
   const [isLoadingSubtasks, setIsLoadingSubtasks] = useState(false);
   const aiProvider = getAiProvider();
@@ -53,15 +73,23 @@ const NodeEditorSidebar = ({
       setGithubIssueUrl(node.githubIssueUrl || '');
       setCurrentTagInput('');
       setNewCriterionInput('');
+      setNewLinkedFileInput('');
+      setVerifyCommandInput(node.verification?.command || '');
       setShowAgentDetails(
         Boolean(
           node.claim ||
             (node.acceptanceCriteria && node.acceptanceCriteria.length > 0) ||
-            node.verification
+            node.verification ||
+            (node.linkedFiles && node.linkedFiles.length > 0) ||
+            node.drift
         )
       );
     }
   }, [node]);
+
+  useEffect(() => {
+    setLastCheckOutput(null);
+  }, [node?.id]);
 
   const handleSave = useCallback(() => {
     if (node) {
@@ -257,6 +285,95 @@ const NodeEditorSidebar = ({
       githubIssueUrl: githubIssueUrl.trim(),
       claim: undefined,
     });
+  };
+
+  const handleAddLinkedFile = () => {
+    const filePath = newLinkedFileInput.trim().replace(/\\/g, '/');
+    if (!node || !filePath) return;
+    const current = node.linkedFiles || [];
+    if (current.includes(filePath)) {
+      setNewLinkedFileInput('');
+      return;
+    }
+    setNewLinkedFileInput('');
+    onUpdateNode({
+      ...node,
+      title,
+      description,
+      status,
+      tags,
+      iconId: selectedIconId,
+      githubIssueUrl: githubIssueUrl.trim(),
+      linkedFiles: [...current, filePath],
+    });
+  };
+
+  const handleRemoveLinkedFile = (filePath: string) => {
+    if (!node) return;
+    const next = (node.linkedFiles || []).filter((f) => f !== filePath);
+    onUpdateNode({
+      ...node,
+      title,
+      description,
+      status,
+      tags,
+      iconId: selectedIconId,
+      githubIssueUrl: githubIssueUrl.trim(),
+      linkedFiles: next,
+    });
+  };
+
+  const handleSaveVerifyCommand = () => {
+    if (!node) return;
+    const cmd = verifyCommandInput.trim();
+    if (cmd === (node.verification?.command || '')) return;
+    onUpdateNode({
+      ...node,
+      title,
+      description,
+      status,
+      tags,
+      iconId: selectedIconId,
+      githubIssueUrl: githubIssueUrl.trim(),
+      verification: cmd
+        ? {
+            status: node.verification?.status || 'unverified',
+            summary: node.verification?.summary,
+            verifiedBy: node.verification?.verifiedBy,
+            verifiedAt: node.verification?.verifiedAt,
+            filesTouched: node.verification?.filesTouched,
+            command: cmd,
+          }
+        : node.verification
+        ? { ...node.verification, command: undefined }
+        : undefined,
+    });
+  };
+
+  const handleCheckDriftClick = async () => {
+    if (!node || !onCheckNodeDrift) return;
+    setIsCheckingDrift(true);
+    try {
+      await onCheckNodeDrift(node.id);
+    } finally {
+      setIsCheckingDrift(false);
+    }
+  };
+
+  const handleRunCheckClick = async () => {
+    if (!node || !onRunNodeCheck) return;
+    const cmd = verifyCommandInput.trim();
+    if (!cmd) return;
+    handleSaveVerifyCommand();
+    setIsRunningCheck(true);
+    try {
+      const result = await onRunNodeCheck(node.id, cmd);
+      if (result) {
+        setLastCheckOutput(result);
+      }
+    } finally {
+      setIsRunningCheck(false);
+    }
   };
 
   if (!node) {
@@ -687,6 +804,144 @@ const NodeEditorSidebar = ({
                   )}
                 </div>
               )}
+
+              {/* Linked Files & Passive Drift */}
+              <div className="space-y-1.5 pt-1 border-t border-white/[0.05]">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1.5 text-[10.5px] font-medium text-[#7E8799]">
+                    <span>Linked Files &amp; Drift</span>
+                    {node.drift?.status === 'clean' && (
+                      <span className="font-mono text-[9px] px-1.5 py-[1px] rounded bg-emerald-500/12 border border-emerald-500/25 text-emerald-300">
+                        CLEAN
+                      </span>
+                    )}
+                    {node.drift?.status === 'drifted' && (
+                      <span className="font-mono text-[9px] px-1.5 py-[1px] rounded bg-amber-500/15 border border-amber-500/35 text-amber-300">
+                        DRIFTED
+                      </span>
+                    )}
+                    {node.drift?.status === 'missing' && (
+                      <span className="font-mono text-[9px] px-1.5 py-[1px] rounded bg-rose-500/15 border border-rose-500/35 text-rose-300">
+                        MISSING
+                      </span>
+                    )}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={handleCheckDriftClick}
+                    disabled={!isWorkspaceSyncActive || !onCheckNodeDrift || isCheckingDrift}
+                    className="px-2 py-0.5 rounded-md bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.08] text-[10.5px] font-medium text-[#D5DAE5] transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+                    title={!isWorkspaceSyncActive ? 'Connect local workspace sync to check drift' : 'Check linked files against git and mtime'}
+                  >
+                    {isCheckingDrift ? 'Checking…' : 'Check Drift'}
+                  </button>
+                </div>
+
+                {(node.linkedFiles || []).length > 0 && (
+                  <div className="flex flex-wrap gap-1">
+                    {(node.linkedFiles || []).map((file) => (
+                      <span
+                        key={file}
+                        className="inline-flex items-center gap-1 font-mono text-[10px] px-1.5 py-0.5 rounded bg-[#161820] border border-white/[0.08] text-[#B4BCCB]"
+                      >
+                        <span className="truncate max-w-[180px]">{file}</span>
+                        <button
+                          type="button"
+                          onClick={() => handleRemoveLinkedFile(file)}
+                          className="text-[#646C7E] hover:text-rose-400"
+                          aria-label={`Remove linked file ${file}`}
+                        >
+                          <XMarkIcon className="w-2.5 h-2.5" />
+                        </button>
+                      </span>
+                    ))}
+                  </div>
+                )}
+
+                <div className="flex items-center gap-1.5">
+                  <input
+                    type="text"
+                    value={newLinkedFileInput}
+                    onChange={(e) => setNewLinkedFileInput(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        handleAddLinkedFile();
+                      }
+                    }}
+                    placeholder="src/path/to/file.ts"
+                    className={`${inputClass} py-1 font-mono text-[11px]`}
+                  />
+                  <button
+                    type="button"
+                    onClick={handleAddLinkedFile}
+                    className="px-2 py-1 rounded-lg bg-white/[0.06] hover:bg-white/[0.11] border border-white/[0.09] text-[11.5px] font-medium text-[#D5DAE5] flex-shrink-0"
+                  >
+                    Add
+                  </button>
+                </div>
+
+                {node.drift && (node.drift.changedFiles?.length || node.drift.missingFiles?.length) ? (
+                  <div className="p-2 rounded-md bg-[#0B0C0F] border border-white/[0.06] space-y-1 text-[10.5px] font-mono">
+                    {node.drift.missingFiles?.map((f) => (
+                      <div key={`m-${f}`} className="text-rose-300 truncate">missing: {f}</div>
+                    ))}
+                    {node.drift.changedFiles?.map((f) => (
+                      <div key={`c-${f}`} className="text-amber-300 truncate">changed: {f}</div>
+                    ))}
+                  </div>
+                ) : null}
+              </div>
+
+              {/* Explicit User-Clicked Run Verification Check */}
+              <div className="space-y-1.5 pt-1 border-t border-white/[0.05]">
+                <label htmlFor="node-verify-command" className="block text-[10.5px] font-medium text-[#7E8799]">
+                  Verification Command (runs only on click)
+                </label>
+                <div className="flex items-center gap-1.5">
+                  <input
+                    id="node-verify-command"
+                    type="text"
+                    value={verifyCommandInput}
+                    onChange={(e) => setVerifyCommandInput(e.target.value)}
+                    onBlur={handleSaveVerifyCommand}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        handleSaveVerifyCommand();
+                      }
+                    }}
+                    placeholder="npm test"
+                    className={`${inputClass} py-1 font-mono text-[11px]`}
+                  />
+                  <button
+                    type="button"
+                    onClick={handleRunCheckClick}
+                    disabled={!isWorkspaceSyncActive || !onRunNodeCheck || !verifyCommandInput.trim() || isRunningCheck}
+                    className="px-2.5 py-1 rounded-lg bg-accent/20 hover:bg-accent/30 border border-accent/35 text-[11.5px] font-medium text-[#93C5FD] transition-colors flex-shrink-0 disabled:opacity-40 disabled:cursor-not-allowed"
+                    title={!isWorkspaceSyncActive ? 'Connect local workspace sync to run checks' : 'Execute verification command once in repo root'}
+                  >
+                    {isRunningCheck ? 'Running…' : 'Run Check'}
+                  </button>
+                </div>
+                {lastCheckOutput && (
+                  <div className={`p-2 rounded-md bg-[#0B0C0F] border text-[10.5px] font-mono space-y-1 ${
+                    lastCheckOutput.ok ? 'border-emerald-500/30' : 'border-rose-500/30'
+                  }`}>
+                    <div className="flex items-center justify-between text-[10px]">
+                      <span className={lastCheckOutput.ok ? 'text-emerald-300 font-semibold' : 'text-rose-300 font-semibold'}>
+                        {lastCheckOutput.ok ? 'PASSED' : 'FAILED'} (exit {lastCheckOutput.exitCode})
+                      </span>
+                      <span className="text-[#7E8799]">{lastCheckOutput.durationMs}ms</span>
+                    </div>
+                    {(lastCheckOutput.stdout || lastCheckOutput.stderr) && (
+                      <pre className="whitespace-pre-wrap break-words max-h-28 overflow-y-auto text-[#B4BCCB] text-[10px] leading-snug">
+                        {lastCheckOutput.stdout || lastCheckOutput.stderr}
+                      </pre>
+                    )}
+                  </div>
+                )}
+              </div>
             </div>
           )}
         </div>

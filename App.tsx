@@ -1989,6 +1989,83 @@ const App: React.FC<AppProps> = ({ authState }) => {
     }
   }, [currentProjectId, isWorkspaceSyncActive, pushToast]);
 
+  const handleCheckNodeDrift = useCallback(async (nodeId: string) => {
+    if (!currentProjectId || !isWorkspaceSyncActive) return;
+    try {
+      const currentHash = JSON.stringify({ nodes: nodesRef.current, edges: edgesRef.current });
+      if (lastSyncedWorkspaceHashRef.current.get(currentProjectId) !== currentHash) {
+        if (workspaceSaveTimerRef.current !== null) {
+          window.clearTimeout(workspaceSaveTimerRef.current);
+          workspaceSaveTimerRef.current = null;
+        }
+        await workspaceSyncService.saveCanvas(currentProjectId, nodesRef.current, edgesRef.current);
+        lastSyncedWorkspaceHashRef.current.set(currentProjectId, currentHash);
+      }
+      const report = await workspaceSyncService.checkDrift(currentProjectId, { nodeId });
+      const nextNodes: NodeData[] = (report.nodes || []).map((n: NodeData) => ({
+        ...n,
+        width: n.width || NODE_WIDTH,
+        height: n.height || NODE_HEIGHT,
+        tags: Array.isArray(n.tags) ? n.tags : [],
+        iconId: n.iconId || 'github',
+        githubIssueUrl: n.githubIssueUrl || undefined,
+      }));
+      lastSyncedWorkspaceHashRef.current.set(
+        currentProjectId,
+        JSON.stringify({ nodes: nextNodes, edges: edgesRef.current })
+      );
+      setNodesInternal(nextNodes);
+      const checked = report.results.find((r) => r.nodeId === nodeId);
+      if (!checked) {
+        pushToast('info', 'No linked files', 'Add linked files to check drift on this node.');
+      } else if (checked.drift.status === 'clean') {
+        pushToast('success', 'Plan grounded', checked.drift.summary || 'All linked files clean.');
+      } else if (checked.drift.status === 'drifted') {
+        pushToast('warning', 'Drift detected', checked.drift.summary || 'Linked files changed.');
+      } else {
+        pushToast('error', 'Missing files', checked.drift.summary || 'Linked files are missing.');
+      }
+    } catch (error) {
+      pushToast('error', 'Drift check failed', error instanceof Error ? error.message : 'Unable to check drift.');
+    }
+  }, [currentProjectId, isWorkspaceSyncActive, pushToast, setNodesInternal]);
+
+  const handleRunNodeCheck = useCallback(async (nodeId: string, command: string) => {
+    if (!currentProjectId || !isWorkspaceSyncActive) return null;
+    try {
+      const result = await workspaceSyncService.runNodeCheck(currentProjectId, nodeId, { command });
+      const updatedNode: NodeData = {
+        ...result.node,
+        width: result.node.width || NODE_WIDTH,
+        height: result.node.height || NODE_HEIGHT,
+        tags: Array.isArray(result.node.tags) ? result.node.tags : [],
+        iconId: result.node.iconId || 'github',
+        githubIssueUrl: result.node.githubIssueUrl || undefined,
+      };
+      const nextNodes = nodesRef.current.map((n) => (n.id === nodeId ? updatedNode : n));
+      lastSyncedWorkspaceHashRef.current.set(
+        currentProjectId,
+        JSON.stringify({ nodes: nextNodes, edges: edgesRef.current })
+      );
+      setNodesInternal(nextNodes);
+      if (result.ok) {
+        pushToast('success', 'Check passed', `Exit 0 in ${result.durationMs}ms.`);
+      } else {
+        pushToast('warning', 'Check failed', `Exit ${result.exitCode} in ${result.durationMs}ms.`);
+      }
+      return {
+        ok: result.ok,
+        exitCode: result.exitCode,
+        durationMs: result.durationMs,
+        stdout: result.stdout,
+        stderr: result.stderr,
+      };
+    } catch (error) {
+      pushToast('error', 'Run check failed', error instanceof Error ? error.message : 'Unable to run command.');
+      return null;
+    }
+  }, [currentProjectId, isWorkspaceSyncActive, pushToast, setNodesInternal]);
+
 
   const setNodesFromCanvas = useCallback((updater: React.SetStateAction<NodeData[]>) => {
     if (!currentProjectId) return;
@@ -2237,6 +2314,9 @@ const App: React.FC<AppProps> = ({ authState }) => {
                         handleAddSubtaskNodes(parentId, titles, `Subtask of selected parent.`)
                       }
                       currentProjectGitHubRepoUrl={currentProject?.githubRepoUrl}
+                      isWorkspaceSyncActive={isWorkspaceSyncActive}
+                      onCheckNodeDrift={handleCheckNodeDrift}
+                      onRunNodeCheck={handleRunNodeCheck}
                     />
                   )}
                 </div>
