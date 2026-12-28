@@ -2116,9 +2116,22 @@ export class CogniCraftStore {
     projectId?: string;
     autoPropose?: boolean;
     proposedBy?: string;
+    maxFiles?: number;
+    maxDepth?: number;
+    respectGitignore?: boolean;
+    focusPaths?: string[];
+    excludeDirs?: string[];
+    maxSuggestedNodes?: number;
   } = {}): CodebaseScanResult & { proposal?: PlanProposal } {
     const targetRepo = path.resolve(input.repoPath?.trim() || this.workspacePath || process.cwd());
-    const scan = runCodebaseScan(targetRepo);
+    const scan = runCodebaseScan(targetRepo, {
+      maxFiles: input.maxFiles,
+      maxDepth: input.maxDepth,
+      respectGitignore: input.respectGitignore,
+      focusPaths: input.focusPaths,
+      excludeDirs: input.excludeDirs,
+      maxSuggestedNodes: input.maxSuggestedNodes,
+    });
 
     if (input.projectId) {
       const doc = this.read();
@@ -2127,11 +2140,14 @@ export class CogniCraftStore {
         projectId: input.projectId,
         type: 'codebase_scanned',
         actor: input.proposedBy?.trim() || 'agent',
-        message: `Scanned ${scan.scannedFileCount} file(s) in ${path.basename(scan.repoRoot)} (${scan.stack.join(', ') || 'unknown stack'})`,
+        message: `Scanned ${scan.scannedFileCount}/${scan.totalDiscoveredFiles} file(s) via ${scan.scanMethod} in ${path.basename(scan.repoRoot)} (${scan.stack.join(', ') || 'unknown stack'}${scan.workspacePackages.length ? `, ${scan.workspacePackages.length} workspace pkg(s)` : ''})`,
         metadata: {
           repoRoot: scan.repoRoot,
+          scanMethod: scan.scanMethod,
           modules: scan.modules.length,
+          workspacePackages: scan.workspacePackages.length,
           routes: scan.routes.length,
+          truncated: scan.truncated,
         },
       });
 
@@ -2146,8 +2162,22 @@ export class CogniCraftStore {
           linkedFiles: n.linkedFiles,
           status: NodeStatus.ToDo,
         }));
-        const stackNode = scan.suggestedNodes.find((n) => n.ref === 'stack');
-        if (stackNode) {
+
+        const validRefs = new Set(scan.suggestedNodes.map((n) => n.ref));
+        const edgeKeys = new Set<string>();
+        if (scan.suggestedEdges.length > 0) {
+          for (const edge of scan.suggestedEdges) {
+            if (!validRefs.has(edge.sourceRef) || !validRefs.has(edge.targetRef)) continue;
+            const key = `${edge.sourceRef}->${edge.targetRef}`;
+            if (edgeKeys.has(key)) continue;
+            edgeKeys.add(key);
+            operations.push({
+              type: 'CREATE_EDGE',
+              sourceRef: edge.sourceRef,
+              targetRef: edge.targetRef,
+            });
+          }
+        } else if (validRefs.has('stack')) {
           for (const candidate of scan.suggestedNodes) {
             if (candidate.ref !== 'stack') {
               operations.push({
@@ -2158,9 +2188,14 @@ export class CogniCraftStore {
             }
           }
         }
+
+        const pkgNote =
+          scan.workspacePackages.length >= 2
+            ? `, ${scan.workspacePackages.length} workspace crates/packages`
+            : '';
         const proposed = this.proposePlan(input.projectId, {
           title: `Codebase Grounding: ${path.basename(scan.repoRoot)}`,
-          summary: `Auto-generated from ${scan.scannedFileCount} scanned files (${scan.stack.join(', ') || 'generic repo'}).`,
+          summary: `Auto-generated from ${scan.scannedFileCount} ${scan.scanMethod} files${pkgNote} (${scan.stack.join(', ') || 'generic repo'}).`,
           proposedBy: input.proposedBy?.trim() || 'repo-grounder',
           operations,
           autoLayout: true,

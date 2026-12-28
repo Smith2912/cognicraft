@@ -11,7 +11,7 @@ import {
   DocumentTextIcon,
   SidebarRightIcon,
 } from './icons';
-import { User, Project } from '../types';
+import { User, Project, WorkspaceRegistration } from '../types';
 import { isSafeHttpUrl } from '../services/urlUtils';
 
 interface HeaderProps {
@@ -32,6 +32,10 @@ interface HeaderProps {
   isRightPanelOpen?: boolean;
   onToggleRightPanel?: () => void;
   onOpenCommandPalette?: () => void;
+  workspaces?: WorkspaceRegistration[];
+  activeStorePath?: string;
+  onSwitchWorkspace?: (workspacePath: string) => void;
+  onSwitchToDefaultStore?: () => void;
 }
 
 const Header: React.FC<HeaderProps> = ({
@@ -52,6 +56,10 @@ const Header: React.FC<HeaderProps> = ({
   isRightPanelOpen = true,
   onToggleRightPanel,
   onOpenCommandPalette,
+  workspaces = [],
+  activeStorePath,
+  onSwitchWorkspace,
+  onSwitchToDefaultStore,
 }) => {
   const [isProjectMenuOpen, setIsProjectMenuOpen] = useState(false);
   const menuRef = useRef<HTMLDivElement>(null);
@@ -134,6 +142,58 @@ const Header: React.FC<HeaderProps> = ({
                 })}
               </div>
               <div className="mt-1 pt-1 border-t border-white/[0.07]">
+                {(workspaces.length > 0 || onSwitchToDefaultStore) && (
+                  <div className="mb-1 pb-1 border-b border-white/[0.07] space-y-0.5">
+                    <div className="px-2.5 py-1 text-[10px] font-medium uppercase tracking-wider text-[#646C7E]">
+                      Workspaces
+                    </div>
+                    {onSwitchToDefaultStore && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onSwitchToDefaultStore();
+                          setIsProjectMenuOpen(false);
+                        }}
+                        className={`w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg text-[12px] text-left transition-colors ${
+                          !activeStorePath || activeStorePath.endsWith('store.json')
+                            ? 'bg-emerald-500/12 text-emerald-200'
+                            : 'text-[#B4BCCB] hover:bg-white/[0.06] hover:text-white'
+                        }`}
+                      >
+                        <span className="truncate">Shared Studio Store</span>
+                        {(!activeStorePath || activeStorePath.endsWith('store.json')) && (
+                          <CheckIcon className="w-3.5 h-3.5 text-emerald-400 flex-shrink-0" />
+                        )}
+                      </button>
+                    )}
+                    {workspaces.map((ws) => {
+                      const isCurrentWs =
+                        Boolean(activeStorePath) &&
+                        activeStorePath!.toLowerCase() === ws.storePath.toLowerCase();
+                      return (
+                        <button
+                          key={ws.id}
+                          type="button"
+                          onClick={() => {
+                            onSwitchWorkspace?.(ws.workspacePath);
+                            setIsProjectMenuOpen(false);
+                          }}
+                          title={ws.workspacePath}
+                          className={`w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg text-[12px] text-left transition-colors ${
+                            isCurrentWs
+                              ? 'bg-emerald-500/12 text-emerald-200'
+                              : 'text-[#B4BCCB] hover:bg-white/[0.06] hover:text-white'
+                          }`}
+                        >
+                          <span className="truncate">{ws.name}</span>
+                          {isCurrentWs && (
+                            <CheckIcon className="w-3.5 h-3.5 text-emerald-400 flex-shrink-0" />
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
                 <button
                   type="button"
                   onClick={() => {

@@ -89,6 +89,7 @@ const App: React.FC<AppProps> = ({ authState }) => {
   const [showMinimap, setShowMinimap] = useState<boolean>(true);
   const [isCommandPaletteOpen, setIsCommandPaletteOpen] = useState<boolean>(false);
   const [registeredWorkspaces, setRegisteredWorkspaces] = useState<WorkspaceRegistration[]>([]);
+  const [activeStorePath, setActiveStorePath] = useState<string>('');
   const isWorkspaceSyncActiveRef = useRef<boolean>(false);
   const skipNextInspectorSwitchRef = useRef<boolean>(false);
   const workspaceGroupsRef = useRef<NodeGroup[]>([]);
@@ -197,6 +198,9 @@ const App: React.FC<AppProps> = ({ authState }) => {
       setGitTelemetry(git);
       if (wsList?.workspaces) {
         setRegisteredWorkspaces(wsList.workspaces);
+        if (wsList.activeStorePath) {
+          setActiveStorePath(wsList.activeStorePath);
+        }
       }
     } catch {
       // ignore transient offline telemetry failures
@@ -2288,6 +2292,7 @@ const App: React.FC<AppProps> = ({ authState }) => {
         teamMembers: p.teamMembers || [],
       }));
       setProjects(mappedProjects);
+      setActiveStorePath(switched.storePath);
       if (mappedProjects.length > 0) {
         setCurrentProjectId(mappedProjects[0].id);
         loadProjectDataRef.current(mappedProjects[0].id);
@@ -2295,6 +2300,31 @@ const App: React.FC<AppProps> = ({ authState }) => {
       pushToast('success', 'Workspace switched', workspacePath);
     } catch (error) {
       pushToast('error', 'Switch failed', error instanceof Error ? error.message : 'Unable to switch workspace.');
+    }
+  }, [isWorkspaceSyncActive, pushToast]);
+
+  const handleSwitchToDefaultStore = useCallback(async () => {
+    if (!isWorkspaceSyncActive) return;
+    try {
+      const switched = await workspaceSyncService.switchWorkspace({ useDefault: true });
+      const mappedProjects: LegacyProject[] = switched.projects.map((p) => ({
+        id: p.id,
+        name: p.name,
+        ownerUsername: p.ownerUsername || 'local',
+        createdAt: p.createdAt,
+        githubRepoUrl: p.githubRepoUrl || '',
+        teamMemberUsernames: p.teamMemberUsernames || [],
+        teamMembers: p.teamMembers || [],
+      }));
+      setProjects(mappedProjects);
+      setActiveStorePath(switched.storePath);
+      if (mappedProjects.length > 0) {
+        setCurrentProjectId(mappedProjects[0].id);
+        loadProjectDataRef.current(mappedProjects[0].id);
+      }
+      pushToast('success', 'Switched to Shared Studio Store', switched.storePath);
+    } catch (error) {
+      pushToast('error', 'Switch failed', error instanceof Error ? error.message : 'Unable to switch store.');
     }
   }, [isWorkspaceSyncActive, pushToast]);
 
@@ -2463,6 +2493,10 @@ const App: React.FC<AppProps> = ({ authState }) => {
               isRightPanelOpen={isRightPanelOpen}
               onToggleRightPanel={toggleRightPanel}
               onOpenCommandPalette={() => setIsCommandPaletteOpen(true)}
+              workspaces={isWorkspaceSyncActive ? registeredWorkspaces : []}
+              activeStorePath={activeStorePath}
+              onSwitchWorkspace={(wp) => void handleSwitchWorkspace(wp)}
+              onSwitchToDefaultStore={isWorkspaceSyncActive ? () => void handleSwitchToDefaultStore() : undefined}
             />
           }
           canvas={

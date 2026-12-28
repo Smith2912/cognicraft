@@ -338,6 +338,7 @@ class WorkspaceSyncService {
   async switchWorkspace(input: {
     workspacePath?: string;
     storePath?: string;
+    useDefault?: boolean;
   }): Promise<{ storePath: string; updatedAt: number; projectCount: number; projects: WorkspaceProjectSummary[] }> {
     const response: ApiResponse<{
       storePath: string;

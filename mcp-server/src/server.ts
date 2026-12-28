@@ -1018,19 +1018,48 @@ export const createCogniCraftMcpServer = (
     'scan_codebase',
     {
       title: 'Scan Codebase & Ground Plan',
-      description: 'Passively inspect a repository (stack, scripts, modules, routes, git branch/worktrees/dirty files) and optionally queue a grounded plan proposal with linkedFiles.',
+      description: 'Fast gitignore-aware repository scanner (uses git ls-files with BFS fallback; up to 25k files). Detects Rust Cargo & JS/TS workspaces, crate/package dependency DAG edges, scripts, routes, and git branch/worktrees, and optionally queues a grounded plan proposal with linkedFiles.',
       inputSchema: {
         repoPath: z.string().optional().describe('Repository directory to scan (defaults to workspacePath or cwd).'),
         projectId: z.string().optional().describe('Optional project ID for activity logging and autoPropose.'),
-        autoPropose: z.boolean().optional().describe('If true with projectId, queue a pending proposal from discovered stack/modules/routes.'),
+        autoPropose: z.boolean().optional().describe('If true with projectId, queue a pending proposal from discovered stack/crates/packages/routes.'),
         proposedBy: z.string().optional(),
+        maxFiles: z.number().int().min(20).max(25000).optional().describe('Maximum files to inspect (default 5000, max 25000).'),
+        maxDepth: z.number().int().min(1).max(16).optional().describe('Maximum relative directory depth (default 8, max 16).'),
+        respectGitignore: z.boolean().optional().describe('Use git ls-files / .gitignore filtering (default true).'),
+        focusPaths: z.array(z.string()).optional().describe('Optional subdirectory prefixes to focus the scan (e.g. ["crates", "scripts"]).'),
+        excludeDirs: z.array(z.string()).optional().describe('Additional directory names to skip.'),
+        maxSuggestedNodes: z.number().int().min(3).max(40).optional().describe('Maximum suggested nodes in autoPropose (default 20, max 40).'),
         workspacePath: workspacePathSchema,
       },
     },
-    async ({ repoPath, projectId, autoPropose, proposedBy, workspacePath }) => {
+    async ({
+      repoPath,
+      projectId,
+      autoPropose,
+      proposedBy,
+      maxFiles,
+      maxDepth,
+      respectGitignore,
+      focusPaths,
+      excludeDirs,
+      maxSuggestedNodes,
+      workspacePath,
+    }) => {
       try {
         return jsonResult(
-          getStore(workspacePath).scanCodebase({ repoPath, projectId, autoPropose, proposedBy })
+          getStore(workspacePath).scanCodebase({
+            repoPath,
+            projectId,
+            autoPropose,
+            proposedBy,
+            maxFiles,
+            maxDepth,
+            respectGitignore,
+            focusPaths,
+            excludeDirs,
+            maxSuggestedNodes,
+          })
         );
       } catch (err) {
         return errorResult(err);

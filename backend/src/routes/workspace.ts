@@ -53,17 +53,22 @@ router.get('/workspaces', (_req, res) => {
 });
 
 router.post('/workspaces/switch', (req, res) => {
-  const { workspacePath, storePath, originClientId } = req.body || {};
-  const targetStore =
-    typeof storePath === 'string' && storePath.trim()
-      ? path.resolve(storePath.trim())
-      : typeof workspacePath === 'string' && workspacePath.trim()
-      ? path.join(path.resolve(workspacePath.trim()), '.cognicraft', 'plan.json')
-      : '';
+  const { workspacePath, storePath, useDefault, originClientId } = req.body || {};
+
+  let targetStore = '';
+  if (useDefault === true) {
+    workspaceStore.resetActiveStorePathOverride();
+    targetStore = workspaceStore.getStorePath();
+  } else if (typeof storePath === 'string' && storePath.trim()) {
+    targetStore = path.resolve(storePath.trim());
+  } else if (typeof workspacePath === 'string' && workspacePath.trim()) {
+    targetStore = path.join(path.resolve(workspacePath.trim()), '.cognicraft', 'plan.json');
+  }
+
   if (!targetStore) {
     return res.status(400).json({
       error: 'Bad Request',
-      message: 'Provide workspacePath or storePath',
+      message: 'Provide workspacePath, storePath, or useDefault: true',
     });
   }
 

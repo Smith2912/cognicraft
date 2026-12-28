@@ -848,4 +848,106 @@ describe('cognicraft-mcp server', () => {
     expect(missingReport.summary.missing).toBe(1);
     expect(missingReport.results[0].drift.status).toBe('missing');
   });
+
+  it('skips gitignored junk dirs, discovers Rust Cargo workspace crate DAG edges, and supports focusPaths/maxFiles', async () => {
+    const repoDir = path.join(tmpDir, 'rust-monorepo');
+    fs.mkdirSync(path.join(repoDir, 'crates', 'core', 'src'), { recursive: true });
+    fs.mkdirSync(path.join(repoDir, 'crates', 'net', 'src'), { recursive: true });
+    fs.mkdirSync(path.join(repoDir, 'crates', 'server', 'src'), { recursive: true });
+    fs.mkdirSync(path.join(repoDir, 'local', 'cache'), { recursive: true });
+
+    // Ignore /local/ and populate 500 junk files that previously exhausted the 400-file DFS cap
+    fs.writeFileSync(path.join(repoDir, '.gitignore'), '/local/\n/target/\n', 'utf8');
+    for (let i = 0; i < 500; i += 1) {
+      fs.writeFileSync(path.join(repoDir, 'local', 'cache', `blob-${i}.dat`), 'x', 'utf8');
+    }
+
+    fs.writeFileSync(
+      path.join(repoDir, 'Cargo.toml'),
+      `[workspace]\nmembers = ["crates/core", "crates/net", "crates/server"]\n\n[workspace.package]\nedition = "2024"\n\n[workspace.dependencies]\nserde = "1"\n`,
+      'utf8'
+    );
+    fs.writeFileSync(
+      path.join(repoDir, 'crates', 'core', 'Cargo.toml'),
+      `[package]\nname = "demo-core"\ndescription = "Shared types"\n[dependencies]\nserde.workspace = true\n`,
+      'utf8'
+    );
+    fs.writeFileSync(path.join(repoDir, 'crates', 'core', 'src', 'lib.rs'), 'pub struct Id;\n', 'utf8');
+
+    fs.writeFileSync(
+      path.join(repoDir, 'crates', 'net', 'Cargo.toml'),
+      `[package]\nname = "demo-net"\n[dependencies]\ndemo-core = { path = "../core" }\n`,
+      'utf8'
+    );
+    fs.writeFileSync(path.join(repoDir, 'crates', 'net', 'src', 'lib.rs'), 'pub fn listen() {}\n', 'utf8');
+
+    fs.writeFileSync(
+      path.join(repoDir, 'crates', 'server', 'Cargo.toml'),
+      `[package]\nname = "demo-server"\n[target.'cfg(windows)'.dependencies]\ndemo-net = { path = "../net" }\ndemo-core = { path = "../core" }\n`,
+      'utf8'
+    );
+    fs.writeFileSync(
+      path.join(repoDir, 'crates', 'server', 'src', 'main.rs'),
+      `fn main() { let _ = ".route(\\"/health\\", ok)"; }\n`,
+      'utf8'
+    );
+
+    const project = parseToolJson(
+      await client.callTool({
+        name: 'create_project',
+        arguments: { name: 'Rust Workspace Test', workspacePath: repoDir },
+      })
+    );
+
+    const scanRes = parseToolJson(
+      await client.callTool({
+        name: 'scan_codebase',
+        arguments: {
+          projectId: project.id,
+          repoPath: repoDir,
+          autoPropose: true,
+          workspacePath: repoDir,
+        },
+      })
+    );
+
+    expect(scanRes.truncated).toBe(false);
+    expect(scanRes.scannedFileCount).toBeLessThan(20);
+    expect(scanRes.stack).toContain('Rust');
+    expect(scanRes.stack).toContain('Rust Edition 2024');
+    expect(scanRes.stack).toContain('Serde');
+    expect(scanRes.workspacePackages.map((p: any) => p.name)).toEqual([
+      'demo-core',
+      'demo-net',
+      'demo-server',
+    ]);
+    const serverPkg = scanRes.workspacePackages.find((p: any) => p.name === 'demo-server');
+    expect(serverPkg.internalDeps).toEqual(['demo-core', 'demo-net']);
+
+    // Verify autoPropose emitted crate-to-crate dependency edges
+    const edges = scanRes.proposal.operations.filter((op: any) => op.type === 'CREATE_EDGE');
+    expect(edges.some((e: any) => e.sourceRef === 'pkg_demo_core' && e.targetRef === 'pkg_demo_net')).toBe(true);
+    expect(edges.some((e: any) => e.sourceRef === 'pkg_demo_net' && e.targetRef === 'pkg_demo_server')).toBe(true);
+    expect(edges.some((e: any) => e.sourceRef === 'pkg_demo_core' && e.targetRef === 'pkg_demo_server')).toBe(true);
+
+    // Verify focusPaths restricts discovered files
+    const focused = parseToolJson(
+      await client.callTool({
+        name: 'scan_codebase',
+        arguments: { repoPath: repoDir, focusPaths: ['crates/core'] },
+      })
+    );
+    expect(focused.scannedFileCount).toBe(2);
+    expect(focused.truncated).toBe(false);
+
+    // Verify maxFiles sets truncated + truncationHint (minimum clamped maxFiles is 20)
+    const unignored = parseToolJson(
+      await client.callTool({
+        name: 'scan_codebase',
+        arguments: { repoPath: repoDir, respectGitignore: false, maxFiles: 25 },
+      })
+    );
+    expect(unignored.truncated).toBe(true);
+    expect(unignored.truncationHint).toBeTruthy();
+  });
 });

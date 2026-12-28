@@ -23,7 +23,7 @@ Use the `cognicraft` MCP server (**35 tools, 5 resources/templates**) for full r
    - Call `list_projects` (or `create_project`).
    - Call `get_mission_state` (or read `cognicraft://project/{projectId}/mission`) to inspect `autopilotState`, execution `waves`, `activeClaims`, `pendingProposals`, `groups`, `recentActivity`, and queued UI `commands`.
    - Call `poll_commands` early and acknowledge handled UI commands (`pause_autopilot`, `resume_autopilot`, `retry_node`, `dispatch_node`, `release_claim`) with `ack_command`.
-   - On an existing repo, run `scan_codebase` (with optional `autoPropose: true`) to discover stack, scripts, modules, routes, and git branch/worktrees while attaching grounded `linkedFiles`.
+   - On an existing repo, run `scan_codebase` (with optional `autoPropose: true`, `maxFiles` up to `25000`, `maxDepth`, `respectGitignore`, `focusPaths`, `excludeDirs`, `maxSuggestedNodes`) to fast-scan via `git ls-files` (BFS fallback), discover stack, Rust Cargo / JS workspace crates & internal dependency DAG edges, scripts, routes, and git branch/worktrees with grounded `linkedFiles`.
 
 2. **Propose major plans for human approval**
    - Prefer `propose_plan` instead of direct `bulk_apply` for large architecture changes — it surfaces a floating review banner in Obsidian Studio with 1-click **Approve & Apply** / **Reject**.
