@@ -34,7 +34,7 @@ npm install
 cp .env.example .env
 
 # Configure backend environment
-# Edit backend/.env and set all required variables (see backend/README.md)
+# Edit backend/.env and set all required variables (see ../backend/README.md)
 ```
 
 ### 3. Database Setup
@@ -47,7 +47,7 @@ cd backend && npm run migrate
 ```
 
 ### 4. GitHub OAuth Setup
-Follow `backend/GITHUB_OAUTH_SETUP.md` for detailed OAuth configuration.
+Follow `../backend/GITHUB_OAUTH_SETUP.md` for detailed OAuth configuration.
 
 ### 5. Run Development Servers
 
