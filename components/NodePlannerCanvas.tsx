@@ -17,6 +17,7 @@ export interface NodePlannerCanvasHandle {
   zoomOutCanvas: () => void;
   resetZoom: () => void;
   fitView: (nodesToFit?: NodeData[]) => void;
+  focusNode: (nodeId: string) => void;
 }
 
 interface NodePlannerCanvasProps {
@@ -205,7 +206,19 @@ const NodePlannerCanvas = forwardRef<NodePlannerCanvasHandle, NodePlannerCanvasP
         const finalVy = contentCenterY - finalVh / 2;
 
         setViewBox([finalVx, finalVy, finalVw, finalVh]);
-    }
+    },
+    focusNode: (nodeId: string) => {
+      const target = nodes.find((n) => n.id === nodeId);
+      if (!target) return;
+      const centerX = target.x + (target.width || NODE_WIDTH) / 2;
+      const centerY = target.y + (target.height || NODE_HEIGHT) / 2;
+      setViewBox((current) => [
+        centerX - current[2] / 2,
+        centerY - current[3] / 2,
+        current[2],
+        current[3],
+      ]);
+    },
   }), [applyZoom, nodes, NODE_WIDTH, NODE_HEIGHT, INITIAL_VIEWBOX_WIDTH, INITIAL_VIEWBOX_HEIGHT]);
 
 

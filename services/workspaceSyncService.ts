@@ -1,7 +1,59 @@
 import { apiClient, ApiResponse } from './apiClient.js';
 import { API_CONFIG } from './config.js';
 import { generateUuid } from './id.js';
-import { AutopilotState, EdgeData, NodeData, NodeDriftInfo, NodeGroup, PlanProposal, Project } from '../types.js';
+import {
+  ActivityEvent,
+  AutopilotState,
+  EdgeData,
+  NodeData,
+  NodeDriftInfo,
+  NodeGroup,
+  PlanProposal,
+  Project,
+  TaskClaim,
+  UiCommand,
+  UiCommandType,
+  WorkspaceRegistration,
+} from '../types.js';
+
+export interface MissionWaveSummary {
+  wave: number;
+  total: number;
+  done: number;
+  inProgress: number;
+  blocked: number;
+  todo: number;
+  nodeIds: string[];
+  nodes: Array<{
+    id: string;
+    title: string;
+    status: string;
+    claim?: TaskClaim;
+    groupId?: string;
+    verificationStatus?: string;
+  }>;
+}
+
+export interface MissionStateResponse {
+  project: WorkspaceProjectSummary;
+  autopilotState: AutopilotState;
+  waves: MissionWaveSummary[];
+  currentWave: number;
+  readySummary: {
+    ready: NodeData[];
+    claimed: NodeData[];
+    expiredClaims: NodeData[];
+    inProgress: NodeData[];
+    blocked: NodeData[];
+    doneCount: number;
+    totalCount: number;
+  };
+  activeClaims: Array<{ nodeId: string; title: string; claim: TaskClaim }>;
+  pendingProposals: PlanProposal[];
+  groups: NodeGroup[];
+  recentActivity: ActivityEvent[];
+  commands: UiCommand[];
+}
 
 export interface GitTelemetry {
   isGitRepo: boolean;
@@ -214,6 +266,87 @@ class WorkspaceSyncService {
     const response: ApiResponse<RunNodeCheckResponse> = await apiClient.post(
       `/api/v1/workspace/projects/${encodeURIComponent(projectId)}/nodes/${encodeURIComponent(nodeId)}/run-check`,
       { ...options, confirmUserAction: true, originClientId: this.clientId },
+      { _silent: true }
+    );
+    return response.data;
+  }
+
+  async getMissionState(
+    projectId: string,
+    options: { activityLimit?: number; commandStatus?: 'pending' | 'acked' | 'all' } = {}
+  ): Promise<MissionStateResponse> {
+    const params = new URLSearchParams();
+    if (options.activityLimit !== undefined) params.set('activityLimit', String(options.activityLimit));
+    if (options.commandStatus) params.set('commandStatus', options.commandStatus);
+    const qs = params.toString() ? `?${params.toString()}` : '';
+    const response: ApiResponse<MissionStateResponse> = await apiClient.get(
+      `/api/v1/workspace/projects/${encodeURIComponent(projectId)}/mission${qs}`,
+      { _silent: true }
+    );
+    return response.data;
+  }
+
+  async setAutopilotState(
+    projectId: string,
+    state: AutopilotState,
+    reason?: string
+  ): Promise<{ projectId: string; autopilotState: AutopilotState; updatedAt: number }> {
+    const response: ApiResponse<{ projectId: string; autopilotState: AutopilotState; updatedAt: number }> =
+      await apiClient.post(
+        `/api/v1/workspace/projects/${encodeURIComponent(projectId)}/autopilot`,
+        { state, reason, actor: 'studio-ui', originClientId: this.clientId },
+        { _silent: true }
+      );
+    return response.data;
+  }
+
+  async enqueueCommand(
+    projectId: string,
+    input: { type: UiCommandType | string; nodeId?: string; payload?: Record<string, any>; issuedBy?: string }
+  ): Promise<UiCommand> {
+    const response: ApiResponse<{ command: UiCommand }> = await apiClient.post(
+      `/api/v1/workspace/projects/${encodeURIComponent(projectId)}/commands`,
+      { ...input, issuedBy: input.issuedBy || 'studio-ui', originClientId: this.clientId },
+      { _silent: true }
+    );
+    return response.data.command;
+  }
+
+  async logActivity(
+    projectId: string,
+    input: { type?: string; actor?: string; message: string; nodeId?: string }
+  ): Promise<ActivityEvent> {
+    const response: ApiResponse<{ event: ActivityEvent }> = await apiClient.post(
+      `/api/v1/workspace/projects/${encodeURIComponent(projectId)}/activity`,
+      {
+        ...input,
+        type: input.type || 'custom',
+        actor: input.actor || 'studio-ui',
+        originClientId: this.clientId,
+      },
+      { _silent: true }
+    );
+    return response.data.event;
+  }
+
+  async listWorkspaces(): Promise<{ activeStorePath: string; workspaces: WorkspaceRegistration[] }> {
+    const response: ApiResponse<{ activeStorePath: string; workspaces: WorkspaceRegistration[] }> =
+      await apiClient.get('/api/v1/workspace/workspaces', { _silent: true });
+    return response.data;
+  }
+
+  async switchWorkspace(input: {
+    workspacePath?: string;
+    storePath?: string;
+  }): Promise<{ storePath: string; updatedAt: number; projectCount: number; projects: WorkspaceProjectSummary[] }> {
+    const response: ApiResponse<{
+      storePath: string;
+      updatedAt: number;
+      projectCount: number;
+      projects: WorkspaceProjectSummary[];
+    }> = await apiClient.post(
+      '/api/v1/workspace/workspaces/switch',
+      { ...input, originClientId: this.clientId },
       { _silent: true }
     );
     return response.data;

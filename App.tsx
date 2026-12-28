@@ -1,5 +1,5 @@
 import React, { useState, useCallback, useEffect, useRef, useReducer, useMemo } from 'react';
-import { NodeData, EdgeData, NodeStatus, Point, ChatMessage, AiAction, PlanProposal, User as LegacyUser, Project as LegacyProject } from './types';
+import { NodeData, EdgeData, NodeStatus, Point, ChatMessage, AiAction, AutopilotState, PlanProposal, UiCommandType, User as LegacyUser, Project as LegacyProject } from './types';
 import { NODE_WIDTH, NODE_HEIGHT, GRID_SIZE } from './constants';
 import { appReducer, createInitialAppState, HistoryState, StateUpdater } from './appReducer';
 import { getAiProvider } from './services/aiProvider';
@@ -7,6 +7,8 @@ import { buildChatPrompt } from './services/aiPrompts';
 import { generatePlanMarkdown } from './services/markdownService';
 import { autoLayoutNodes, recomputeEdgeHandles } from './services/layoutService';
 import { parseAiActionsFromResponse } from './services/aiActions';
+import { buildT3WavePrompt, computeClientWaves } from './services/missionUtils';
+import type { GitTelemetry, MissionStateResponse } from './services/workspaceSyncService';
 
 // Backend service imports
 import { 
@@ -26,6 +28,7 @@ import type { AuthState } from './components/AuthWrapper';
 import NodePlannerCanvas, { NodePlannerCanvasHandle } from './components/NodePlannerCanvas';
 import NodeEditorSidebar from './components/NodeEditorSidebar';
 import ChatPanel from './components/ChatPanel';
+import MissionControlPanel from './components/MissionControlPanel';
 import Header from './components/Header';
 import LeftControlsToolbar from './components/LeftControlsToolbar';
 import SettingsPanel from './components/SettingsPanel';
@@ -74,7 +77,11 @@ const App: React.FC<AppProps> = ({ authState }) => {
   const [isWorkspaceSyncActive, setIsWorkspaceSyncActive] = useState<boolean>(false);
   const [workspaceProposals, setWorkspaceProposals] = useState<PlanProposal[]>([]);
   const [isReviewingProposal, setIsReviewingProposal] = useState<boolean>(false);
+  const [missionState, setMissionState] = useState<MissionStateResponse | null>(null);
+  const [gitTelemetry, setGitTelemetry] = useState<GitTelemetry | null>(null);
+  const [isMissionBusy, setIsMissionBusy] = useState<boolean>(false);
   const isWorkspaceSyncActiveRef = useRef<boolean>(false);
+  const skipNextInspectorSwitchRef = useRef<boolean>(false);
   const lastSyncedWorkspaceHashRef = useRef<Map<string, string>>(new Map());
   const workspaceSaveTimerRef = useRef<number | null>(null);
 
@@ -92,7 +99,7 @@ const App: React.FC<AppProps> = ({ authState }) => {
 
   const [showGrid, setShowGrid] = useState<boolean>(true);
   const [zoomPercent, setZoomPercent] = useState<number>(100);
-  const [rightPanelTab, setRightPanelTab] = useState<'inspector' | 'assistant'>('assistant');
+  const [rightPanelTab, setRightPanelTab] = useState<'mission' | 'inspector' | 'assistant'>('mission');
   const [isRightPanelOpen, setIsRightPanelOpen] = useState<boolean>(true);
   const canvasRef = useRef<NodePlannerCanvasHandle>(null);
   const streamAbortControllerRef = useRef<AbortController | null>(null);
@@ -163,6 +170,20 @@ const App: React.FC<AppProps> = ({ authState }) => {
       setIsCheckingHealth(false);
     }
   }, [pushToast]);
+
+  const refreshMissionTelemetry = useCallback(async (projectId: string) => {
+    if (!projectId || !isWorkspaceSyncActiveRef.current) return;
+    try {
+      const [mission, git] = await Promise.all([
+        workspaceSyncService.getMissionState(projectId, { activityLimit: 40, commandStatus: 'pending' }),
+        workspaceSyncService.getGitTelemetry(projectId),
+      ]);
+      setMissionState(mission);
+      setGitTelemetry(git);
+    } catch {
+      // ignore transient offline telemetry failures
+    }
+  }, []);
 
   // Reset processed messages when switching projects
   useEffect(() => {
@@ -364,6 +385,7 @@ const App: React.FC<AppProps> = ({ authState }) => {
           setChatMessages(initialChat.map(m => ({ ...m, isProcessing: false })));
           setConnectingInfo(null);
           setLoadedProjectId(projectId);
+          void refreshMissionTelemetry(projectId);
           if (canvasRef.current) canvasRef.current.fitView(remoteNodes);
           return;
         } catch (error) {
@@ -711,6 +733,7 @@ const App: React.FC<AppProps> = ({ authState }) => {
         }));
         const remoteEdges: EdgeData[] = remoteCanvas.edges || [];
         setWorkspaceProposals(Array.isArray(remoteCanvas.proposals) ? remoteCanvas.proposals : []);
+        void refreshMissionTelemetry(activeId);
         const remoteHash = JSON.stringify({ nodes: remoteNodes, edges: remoteEdges });
         if (lastSyncedWorkspaceHashRef.current.get(activeId) === remoteHash) {
           return;
@@ -2066,6 +2089,131 @@ const App: React.FC<AppProps> = ({ authState }) => {
     }
   }, [currentProjectId, isWorkspaceSyncActive, pushToast, setNodesInternal]);
 
+  const handleToggleAutopilot = useCallback(async (nextState: AutopilotState) => {
+    if (!currentProjectId || !isWorkspaceSyncActive) return;
+    setIsMissionBusy(true);
+    try {
+      await workspaceSyncService.setAutopilotState(currentProjectId, nextState);
+      await refreshMissionTelemetry(currentProjectId);
+      pushToast(
+        nextState === 'paused' ? 'warning' : 'success',
+        nextState === 'paused' ? 'Autopilot paused' : 'Autopilot resumed',
+        nextState === 'paused'
+          ? 'Agents will pause claiming new tasks until resumed.'
+          : 'Agents can claim and execute ready tasks.'
+      );
+    } catch (error) {
+      pushToast('error', 'Autopilot update failed', error instanceof Error ? error.message : 'Unable to update autopilot.');
+    } finally {
+      setIsMissionBusy(false);
+    }
+  }, [currentProjectId, isWorkspaceSyncActive, refreshMissionTelemetry, pushToast]);
+
+  const handleEnqueueCommand = useCallback(async (
+    type: UiCommandType,
+    nodeId?: string,
+    payload?: Record<string, any>
+  ) => {
+    if (!currentProjectId || !isWorkspaceSyncActive) return;
+    setIsMissionBusy(true);
+    try {
+      await workspaceSyncService.enqueueCommand(currentProjectId, { type, nodeId, payload });
+      await refreshMissionTelemetry(currentProjectId);
+      pushToast('info', 'Command queued', `Queued "${type}" for the next agent poll.`);
+    } catch (error) {
+      pushToast('error', 'Command failed', error instanceof Error ? error.message : 'Unable to queue command.');
+    } finally {
+      setIsMissionBusy(false);
+    }
+  }, [currentProjectId, isWorkspaceSyncActive, refreshMissionTelemetry, pushToast]);
+
+  const handleLogActivity = useCallback(async (message: string) => {
+    if (!currentProjectId || !isWorkspaceSyncActive) return;
+    try {
+      await workspaceSyncService.logActivity(currentProjectId, { message, actor: 'studio-ui' });
+      await refreshMissionTelemetry(currentProjectId);
+    } catch (error) {
+      pushToast('error', 'Log failed', error instanceof Error ? error.message : 'Unable to log activity.');
+    }
+  }, [currentProjectId, isWorkspaceSyncActive, refreshMissionTelemetry, pushToast]);
+
+  const handleCheckAllDrift = useCallback(async () => {
+    if (!currentProjectId || !isWorkspaceSyncActive) return;
+    setIsMissionBusy(true);
+    try {
+      const currentHash = JSON.stringify({ nodes: nodesRef.current, edges: edgesRef.current });
+      if (lastSyncedWorkspaceHashRef.current.get(currentProjectId) !== currentHash) {
+        if (workspaceSaveTimerRef.current !== null) {
+          window.clearTimeout(workspaceSaveTimerRef.current);
+          workspaceSaveTimerRef.current = null;
+        }
+        await workspaceSyncService.saveCanvas(currentProjectId, nodesRef.current, edgesRef.current);
+        lastSyncedWorkspaceHashRef.current.set(currentProjectId, currentHash);
+      }
+      const report = await workspaceSyncService.checkDrift(currentProjectId);
+      const nextNodes: NodeData[] = (report.nodes || []).map((n: NodeData) => ({
+        ...n,
+        width: n.width || NODE_WIDTH,
+        height: n.height || NODE_HEIGHT,
+        tags: Array.isArray(n.tags) ? n.tags : [],
+        iconId: n.iconId || 'github',
+        githubIssueUrl: n.githubIssueUrl || undefined,
+      }));
+      lastSyncedWorkspaceHashRef.current.set(
+        currentProjectId,
+        JSON.stringify({ nodes: nextNodes, edges: edgesRef.current })
+      );
+      setNodesInternal(nextNodes);
+      await refreshMissionTelemetry(currentProjectId);
+      pushToast(
+        report.summary.missing > 0 ? 'error' : report.summary.drifted > 0 ? 'warning' : 'success',
+        'Drift scan complete',
+        `${report.summary.clean} clean · ${report.summary.drifted} drifted · ${report.summary.missing} missing`
+      );
+    } catch (error) {
+      pushToast('error', 'Drift scan failed', error instanceof Error ? error.message : 'Unable to check drift.');
+    } finally {
+      setIsMissionBusy(false);
+    }
+  }, [currentProjectId, isWorkspaceSyncActive, refreshMissionTelemetry, pushToast, setNodesInternal]);
+
+  const handleCopyWavePrompt = useCallback((waveNumber?: number) => {
+    const computed =
+      missionState?.waves && missionState.waves.length > 0
+        ? { waves: missionState.waves, currentWave: missionState.currentWave }
+        : computeClientWaves(nodesRef.current, edgesRef.current);
+    const targetWaveNumber = waveNumber || computed.currentWave || 1;
+    const wave = computed.waves.find((w) => w.wave === targetWaveNumber) || computed.waves[0];
+    const waveNodeIds = new Set(wave?.nodeIds || []);
+    const waveNodes = nodesRef.current.filter((n) => waveNodeIds.has(n.id));
+    const prompt = buildT3WavePrompt({
+      projectName: currentProjectName || 'CogniCraft Project',
+      projectId: currentProjectId,
+      waveNumber: wave?.wave || targetWaveNumber,
+      waveNodes,
+      allNodes: nodesRef.current,
+      autopilotState: missionState?.autopilotState || 'running',
+      gitBranch: gitTelemetry?.branch,
+    });
+    navigator.clipboard?.writeText(prompt).then(() => {
+      pushToast('success', `Wave ${wave?.wave || targetWaveNumber} prompt copied`, 'Paste into T3 Code to dispatch agents.');
+    }).catch(() => {
+      pushToast('error', 'Copy failed', 'Clipboard permission was denied.');
+    });
+  }, [missionState, currentProjectName, currentProjectId, gitTelemetry?.branch, pushToast]);
+
+  const handleFocusNodeFromMission = useCallback((nodeId: string, openInspector = false) => {
+    if (!openInspector) {
+      skipNextInspectorSwitchRef.current = true;
+    }
+    setSelectedNodeIdsInternal([nodeId]);
+    setSelectedEdgeIdInternal(null);
+    canvasRef.current?.focusNode(nodeId);
+    if (openInspector) {
+      setRightPanelTab('inspector');
+    }
+  }, [setSelectedNodeIdsInternal, setSelectedEdgeIdInternal]);
+
 
   const setNodesFromCanvas = useCallback((updater: React.SetStateAction<NodeData[]>) => {
     if (!currentProjectId) return;
@@ -2114,9 +2262,13 @@ const App: React.FC<AppProps> = ({ authState }) => {
     handleCloseContextMenu();
   }, [contextMenuState, setEdgesInternal, setSelectedEdgeIdInternal, commitHistory, handleCloseContextMenu]);
 
-  // Automatically surface the Inspector tab when a node is selected
+  // Automatically surface the Inspector tab when a node is selected directly on the canvas
   useEffect(() => {
     if (primarySelectedNodeId) {
+      if (skipNextInspectorSwitchRef.current) {
+        skipNextInspectorSwitchRef.current = false;
+        return;
+      }
       setRightPanelTab('inspector');
     }
   }, [primarySelectedNodeId]);
@@ -2245,16 +2397,23 @@ const App: React.FC<AppProps> = ({ authState }) => {
                   <div className="grid grid-cols-2 gap-1 p-1 rounded-lg bg-[#0B0C0F] border border-white/[0.06]">
                     <button
                       type="button"
-                      onClick={() => setRightPanelTab('assistant')}
+                      onClick={() => setRightPanelTab('mission')}
                       className={`px-3 py-1.5 rounded-md text-[12px] font-medium transition-colors flex items-center justify-center gap-1.5 ${
-                        rightPanelTab === 'assistant'
+                        rightPanelTab === 'mission' || rightPanelTab === 'assistant'
                           ? 'bg-[#1A1D27] text-[#F3F4F6] shadow-sm border border-white/[0.07]'
                           : 'text-[#7E8799] hover:text-[#D5DAE5] border border-transparent'
                       }`}
                     >
-                      <span>Assistant</span>
-                      {requireAiApproval && pendingAiActions.length > 0 && (
-                        <span className="w-1.5 h-1.5 rounded-full bg-amber-400" />
+                      <span
+                        className={`w-1.5 h-1.5 rounded-full ${
+                          missionState?.autopilotState === 'paused' ? 'bg-amber-400' : 'bg-emerald-400'
+                        }`}
+                      />
+                      <span>Mission</span>
+                      {(missionState?.commands || []).filter((c) => c.status === 'pending').length > 0 && (
+                        <span className="font-mono text-[9.5px] px-1 rounded bg-cyan-500/20 text-cyan-200">
+                          {(missionState?.commands || []).filter((c) => c.status === 'pending').length}
+                        </span>
                       )}
                     </button>
                     <button
@@ -2275,33 +2434,65 @@ const App: React.FC<AppProps> = ({ authState }) => {
                 </div>
 
                 <div className="flex-1 min-h-0 overflow-hidden">
-                  {rightPanelTab === 'assistant' ? (
-                    <ChatPanel
-                      messages={chatMessages}
-                      onSendMessage={
-                        currentProjectId
-                          ? handleSendChatMessage
-                          : async () => {
-                              setChatMessages(prev => [
-                                ...prev,
-                                {
-                                  id: generateId('error-system'),
-                                  sender: 'ai',
-                                  text: 'Cannot send message: No active project selected.',
-                                  timestamp: Date.now(),
-                                  isError: true,
-                                },
-                              ]);
-                            }
-                      }
-                      isAiTyping={isAiTyping || !!currentAiMessageId}
-                      onResetChat={currentProjectId ? handleResetChat : () => {}}
-                      disabled={!currentProjectId}
-                      requireAiApproval={requireAiApproval}
-                      pendingAiActions={pendingAiActions}
-                      onApplyPendingAiAction={applyPendingAiActions}
-                      onDismissPendingAiAction={dismissPendingAiActions}
+                  {rightPanelTab === 'mission' ? (
+                    <MissionControlPanel
+                      projectId={currentProjectId}
+                      projectName={currentProjectName}
+                      nodes={nodes}
+                      edges={edges}
+                      isWorkspaceSyncActive={isWorkspaceSyncActive}
+                      missionState={missionState}
+                      gitTelemetry={gitTelemetry}
+                      isBusy={isMissionBusy}
+                      onToggleAutopilot={handleToggleAutopilot}
+                      onEnqueueCommand={handleEnqueueCommand}
+                      onLogActivity={handleLogActivity}
+                      onCheckAllDrift={handleCheckAllDrift}
+                      onCopyWavePrompt={handleCopyWavePrompt}
+                      onFocusNode={handleFocusNodeFromMission}
+                      onOpenOfflineAssistant={() => setRightPanelTab('assistant')}
                     />
+                  ) : rightPanelTab === 'assistant' ? (
+                    <div className="h-full flex flex-col min-h-0">
+                      <div className="px-3.5 py-2 border-b border-white/[0.06] bg-[#0E1015] flex items-center justify-between flex-shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => setRightPanelTab('mission')}
+                          className="text-[11.5px] font-medium text-[#93C5FD] hover:text-white transition-colors"
+                        >
+                          ← Back to Mission
+                        </button>
+                        <span className="font-mono text-[10px] text-[#646C7E]">Legacy local chat</span>
+                      </div>
+                      <div className="flex-1 min-h-0 overflow-hidden">
+                        <ChatPanel
+                          messages={chatMessages}
+                          onSendMessage={
+                            currentProjectId
+                              ? handleSendChatMessage
+                              : async () => {
+                                  setChatMessages(prev => [
+                                    ...prev,
+                                    {
+                                      id: generateId('error-system'),
+                                      sender: 'ai',
+                                      text: 'Cannot send message: No active project selected.',
+                                      timestamp: Date.now(),
+                                      isError: true,
+                                    },
+                                  ]);
+                                }
+                          }
+                          isAiTyping={isAiTyping || !!currentAiMessageId}
+                          onResetChat={currentProjectId ? handleResetChat : () => {}}
+                          disabled={!currentProjectId}
+                          requireAiApproval={requireAiApproval}
+                          pendingAiActions={pendingAiActions}
+                          onApplyPendingAiAction={applyPendingAiActions}
+                          onDismissPendingAiAction={dismissPendingAiActions}
+                        />
+                      </div>
+                    </div>
                   ) : (
                     <NodeEditorSidebar
                       node={selectedNodeDetails ?? null}
