@@ -67,6 +67,8 @@ const App: React.FC<AppProps> = ({ authState }) => {
   // Legacy state (for backward compatibility during transition)
   const [projects, setProjects] = useState<LegacyProject[]>([]);
   const [currentProjectId, setCurrentProjectId] = useState<string | null>(null);
+  const [projectsInitialized, setProjectsInitialized] = useState<boolean>(false);
+  const [loadedProjectId, setLoadedProjectId] = useState<string | null>(null);
   
   const [appState, dispatch] = useReducer(appReducer, undefined, createInitialAppState);
   const { nodes, edges, selectedNodeIds, selectedEdgeId, history, historyIndex } = appState;
@@ -293,6 +295,7 @@ const App: React.FC<AppProps> = ({ authState }) => {
                   timestamp: Date.now()
                 }]);
                 setConnectingInfo(null);
+                setLoadedProjectId(projectId);
                 if (canvasRef.current) canvasRef.current.fitView(remoteNodes);
                 return;
               }
@@ -362,7 +365,8 @@ const App: React.FC<AppProps> = ({ authState }) => {
         },
       });
       setChatMessages(initialChat.map(m => ({...m, isProcessing: false})));
-      setConnectingInfo(null); 
+      setConnectingInfo(null);
+      setLoadedProjectId(projectId);
       if (canvasRef.current) canvasRef.current.fitView(initialNodes);
 
     } catch (error) {
@@ -386,6 +390,7 @@ const App: React.FC<AppProps> = ({ authState }) => {
         timestamp: Date.now()
       }]);
       setConnectingInfo(null);
+      setLoadedProjectId(projectId);
     }
   }, [isAuthenticated, isOnline, pushToast]);
 
@@ -470,6 +475,7 @@ const App: React.FC<AppProps> = ({ authState }) => {
         activeProjectId = newProject.id;
       }
 
+      setProjectsInitialized(true);
       setCurrentProjectId(activeProjectId);
       if (activeProjectId) {
         loadProjectDataRef.current(activeProjectId);
@@ -483,9 +489,9 @@ const App: React.FC<AppProps> = ({ authState }) => {
     };
   }, [isLoading, isAuthenticated, authState?.user?.id]);
 
-  // Auto-save project data with backend integration
+  // Auto-save project data with backend integration (only after current project has hydrated)
   useEffect(() => {
-    if (!currentProjectId) return;
+    if (!currentProjectId || loadedProjectId !== currentProjectId) return;
 
     projectRepository.saveProjectSnapshotDebounced(currentProjectId, {
       nodes,
@@ -515,18 +521,22 @@ const App: React.FC<AppProps> = ({ authState }) => {
     history,
     historyIndex,
     currentProjectId,
+    loadedProjectId,
     isAuthenticated,
     isOnline,
     backendProjects,
   ]);
 
-  useEffect(() => { projectRepository.saveProjects(projects); }, [projects]);
+  useEffect(() => {
+    if (!projectsInitialized) return;
+    projectRepository.saveProjects(projects);
+  }, [projects, projectsInitialized]);
   useEffect(() => { if (currentProjectId) projectRepository.saveCurrentProjectId(currentProjectId); }, [currentProjectId]);
   useEffect(() => { currentUser && projectRepository.saveUser(currentUser); }, [currentUser]);
 
   useEffect(() => {
     const flushSnapshot = () => {
-      if (!currentProjectId) return;
+      if (!currentProjectId || loadedProjectId !== currentProjectId) return;
       projectRepository.saveProjectSnapshot(currentProjectId, {
         nodes,
         edges,
@@ -562,6 +572,7 @@ const App: React.FC<AppProps> = ({ authState }) => {
     };
   }, [
     currentProjectId,
+    loadedProjectId,
     nodes,
     edges,
     chatMessages,
@@ -772,7 +783,7 @@ const App: React.FC<AppProps> = ({ authState }) => {
   }, [currentProjectId, isAuthenticated, isOnline, backendProjects]);
 
   useEffect(() => {
-    if (!currentProjectId) return;
+    if (!currentProjectId || !openclawService.isConfigured()) return;
 
     let cancelled = false;
     let pollingEnabled = false;

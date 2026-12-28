@@ -16,6 +16,10 @@ class OpenClawService {
     return token && token.trim().length > 0 ? token.trim() : undefined;
   }
 
+  public isConfigured(): boolean {
+    return Boolean(this.getToken());
+  }
+
   private buildHeaders() {
     const token = this.getToken();
     return token ? { 'X-OpenClaw-Token': token } : undefined;
