@@ -161,7 +161,7 @@ describe('cognicraft-mcp server', () => {
     expect(bulk.nodeCount).toBe(6);
     expect(bulk.edgeCount).toBe(4);
 
-    // Check grid-snapped layout
+    // Check grid-snapped layout and recomputed vertical edge handles
     const canvas = parseToolJson(
       await client.callTool({ name: 'get_canvas', arguments: { projectId: project.id } })
     );
@@ -169,6 +169,10 @@ describe('cognicraft-mcp server', () => {
     for (const node of canvas.nodes) {
       expect(node.x % 20).toBe(0);
       expect(node.y % 20).toBe(0);
+    }
+    for (const edge of canvas.edges) {
+      expect(edge.sourceHandle).toBe('bottom');
+      expect(edge.targetHandle).toBe('top');
     }
 
     // Check ready tasks: schema (upstream stack=Done) and notes (no upstream) are ready; api/ui are blocked by upstream To Do

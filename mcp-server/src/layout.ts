@@ -1,118 +1,56 @@
-import { EdgeData, GRID_SIZE, NODE_HEIGHT, NODE_WIDTH, NodeData } from './types.js';
+import { EdgeData, GRID_SIZE, HandlePosition, NODE_HEIGHT, NODE_WIDTH, NodeData } from './types.js';
 
-const Y_SPACING_PARENT_CHILD = NODE_HEIGHT * 0.75;
-const X_SPACING_SIBLING_SUBTREE = NODE_WIDTH * 0.3;
-const X_ROOT_SPACING = NODE_WIDTH * 0.5;
+const X_GAP = 60;
+const Y_GAP = 80;
 
-interface LayoutNode extends NodeData {
-  _children: LayoutNode[];
-  _parents: string[];
-  _x: number;
-  _y: number;
-  _width: number;
-  _height: number;
-  _subtreeWidth: number;
-  _isRootCandidate: boolean;
-}
+const snap = (value: number): number => Math.max(GRID_SIZE, Math.round(value / GRID_SIZE) * GRID_SIZE);
 
-function buildGraph(originalNodes: NodeData[], edges: EdgeData[]): Map<string, LayoutNode> {
-  const nodeMap = new Map<string, LayoutNode>();
+export const recomputeEdgeHandles = (nodes: NodeData[], edges: EdgeData[]): EdgeData[] => {
+  const byId = new Map(nodes.map((node) => [node.id, node]));
 
-  originalNodes.forEach((n) => {
-    nodeMap.set(n.id, {
-      ...n,
-      _children: [],
-      _parents: [],
-      _x: n.x,
-      _y: n.y,
-      _width: n.width || NODE_WIDTH,
-      _height: n.height || NODE_HEIGHT,
-      _subtreeWidth: n.width || NODE_WIDTH,
-      _isRootCandidate: true,
-    });
-  });
+  return edges.map((edge) => {
+    const source = byId.get(edge.sourceId);
+    const target = byId.get(edge.targetId);
+    if (!source || !target) return edge;
 
-  edges.forEach((edge) => {
-    const source = nodeMap.get(edge.sourceId);
-    const target = nodeMap.get(edge.targetId);
-    if (source && target && source.id !== target.id) {
-      if (!source._children.some((child) => child.id === target.id)) {
-        source._children.push(target);
+    const sourceW = source.width || NODE_WIDTH;
+    const sourceH = source.height || NODE_HEIGHT;
+    const targetW = target.width || NODE_WIDTH;
+    const targetH = target.height || NODE_HEIGHT;
+
+    const sx = source.x + sourceW / 2;
+    const sy = source.y + sourceH / 2;
+    const tx = target.x + targetW / 2;
+    const ty = target.y + targetH / 2;
+    const dx = tx - sx;
+    const dy = ty - sy;
+
+    let sourceHandle: HandlePosition;
+    let targetHandle: HandlePosition;
+
+    if (Math.abs(dy) >= (sourceH + targetH) * 0.4) {
+      if (dy >= 0) {
+        sourceHandle = 'bottom';
+        targetHandle = 'top';
+      } else {
+        sourceHandle = 'top';
+        targetHandle = 'bottom';
       }
-      if (!target._parents.includes(source.id)) {
-        target._parents.push(source.id);
-      }
-      target._isRootCandidate = false;
+    } else if (dx >= 0) {
+      sourceHandle = 'right';
+      targetHandle = 'left';
+    } else {
+      sourceHandle = 'left';
+      targetHandle = 'right';
     }
+
+    return {
+      ...edge,
+      sourceHandle,
+      targetHandle,
+    };
   });
-
-  return nodeMap;
-}
-
-function computeSubtreeWidths(
-  node: LayoutNode,
-  treeChildren: Map<string, LayoutNode[]>,
-  computed: Set<string>,
-  activeStack: Set<string>,
-  claimedChildren: Set<string>
-): number {
-  if (computed.has(node.id)) {
-    return node._subtreeWidth;
-  }
-  activeStack.add(node.id);
-
-  const ownedChildren: LayoutNode[] = [];
-  for (const child of node._children) {
-    if (activeStack.has(child.id) || claimedChildren.has(child.id)) {
-      continue;
-    }
-    claimedChildren.add(child.id);
-    ownedChildren.push(child);
-  }
-  treeChildren.set(node.id, ownedChildren);
-
-  if (ownedChildren.length === 0) {
-    node._subtreeWidth = node._width;
-  } else {
-    let childrenTotalWidth = 0;
-    ownedChildren.forEach((child, index) => {
-      childrenTotalWidth += computeSubtreeWidths(child, treeChildren, computed, activeStack, claimedChildren);
-      if (index < ownedChildren.length - 1) {
-        childrenTotalWidth += X_SPACING_SIBLING_SUBTREE;
-      }
-    });
-    node._subtreeWidth = Math.max(node._width, childrenTotalWidth);
-  }
-
-  activeStack.delete(node.id);
-  computed.add(node.id);
-  return node._subtreeWidth;
-}
-
-function assignPositions(
-  node: LayoutNode,
-  currentX: number,
-  currentY: number,
-  treeChildren: Map<string, LayoutNode[]>,
-  positioned: Set<string>
-): void {
-  if (positioned.has(node.id)) return;
-  positioned.add(node.id);
-
-  node._x = currentX + (node._subtreeWidth - node._width) / 2;
-  node._y = currentY;
-
-  const children = treeChildren.get(node.id) || [];
-  if (children.length > 0) {
-    const childrenY = currentY + node._height + Y_SPACING_PARENT_CHILD;
-    let childStartX = currentX;
-
-    children.forEach((child) => {
-      assignPositions(child, childStartX, childrenY, treeChildren, positioned);
-      childStartX += child._subtreeWidth + X_SPACING_SIBLING_SUBTREE;
-    });
-  }
-}
+};
 
 export const autoLayoutNodes = (
   originalNodes: NodeData[],
@@ -120,62 +58,155 @@ export const autoLayoutNodes = (
 ): NodeData[] => {
   if (originalNodes.length === 0) return [];
 
-  const nodeMap = buildGraph(originalNodes, edges);
+  const nodeMap = new Map(originalNodes.map((n) => [n.id, n]));
+  const indexMap = new Map(originalNodes.map((n, i) => [n.id, i]));
   const originalXMap = new Map(originalNodes.map((n) => [n.id, n.x]));
 
-  const roots: LayoutNode[] = [];
-  nodeMap.forEach((node) => {
-    if (node._isRootCandidate) {
-      roots.push(node);
-    }
-  });
+  const outgoing = new Map<string, string[]>();
+  const incoming = new Map<string, string[]>();
+  for (const n of originalNodes) {
+    outgoing.set(n.id, []);
+    incoming.set(n.id, []);
+  }
 
-  if (roots.length === 0 && nodeMap.size > 0) {
-    const firstNode = nodeMap.values().next().value;
-    if (firstNode) {
-      roots.push(firstNode);
+  for (const edge of edges) {
+    if (edge.sourceId === edge.targetId) continue;
+    if (!nodeMap.has(edge.sourceId) || !nodeMap.has(edge.targetId)) continue;
+    const out = outgoing.get(edge.sourceId)!;
+    if (!out.includes(edge.targetId)) {
+      out.push(edge.targetId);
+      incoming.get(edge.targetId)!.push(edge.sourceId);
     }
   }
 
-  roots.sort((a, b) => (originalXMap.get(a.id) || 0) - (originalXMap.get(b.id) || 0));
+  const compareInitial = (a: string, b: string): number => {
+    const dx = (originalXMap.get(a) ?? 0) - (originalXMap.get(b) ?? 0);
+    if (dx !== 0) return dx;
+    return (indexMap.get(a) ?? 0) - (indexMap.get(b) ?? 0);
+  };
 
-  const treeChildren = new Map<string, LayoutNode[]>();
-  const computed = new Set<string>();
+  const dagOutgoing = new Map<string, string[]>();
+  const dagIncoming = new Map<string, string[]>();
+  for (const n of originalNodes) {
+    dagOutgoing.set(n.id, []);
+    dagIncoming.set(n.id, []);
+  }
+
+  const visited = new Set<string>();
   const activeStack = new Set<string>();
-  const claimedChildren = new Set<string>(roots.map((r) => r.id));
 
-  for (const root of roots) {
-    computeSubtreeWidths(root, treeChildren, computed, activeStack, claimedChildren);
+  const dfs = (id: string) => {
+    visited.add(id);
+    activeStack.add(id);
+    const children = [...(outgoing.get(id) || [])].sort(compareInitial);
+    for (const childId of children) {
+      if (activeStack.has(childId)) {
+        continue;
+      }
+      dagOutgoing.get(id)!.push(childId);
+      dagIncoming.get(childId)!.push(id);
+      if (!visited.has(childId)) {
+        dfs(childId);
+      }
+    }
+    activeStack.delete(id);
+  };
+
+  const roots = originalNodes
+    .filter((n) => (incoming.get(n.id)?.length || 0) === 0)
+    .map((n) => n.id)
+    .sort(compareInitial);
+
+  for (const rootId of roots) {
+    if (!visited.has(rootId)) dfs(rootId);
+  }
+  const remaining = originalNodes.map((n) => n.id).sort(compareInitial);
+  for (const id of remaining) {
+    if (!visited.has(id)) dfs(id);
   }
 
-  nodeMap.forEach((node) => {
-    if (!computed.has(node.id)) {
-      claimedChildren.add(node.id);
-      roots.push(node);
-      computeSubtreeWidths(node, treeChildren, computed, activeStack, claimedChildren);
-    }
-  });
+  const layerMap = new Map<string, number>();
+  const computeLayer = (id: string): number => {
+    if (layerMap.has(id)) return layerMap.get(id)!;
+    const parents = dagIncoming.get(id) || [];
+    const depth = parents.length === 0 ? 0 : Math.max(...parents.map((p) => computeLayer(p) + 1));
+    layerMap.set(id, depth);
+    return depth;
+  };
+  for (const n of originalNodes) {
+    computeLayer(n.id);
+  }
 
-  const positioned = new Set<string>();
-  let currentGlobalX = GRID_SIZE;
-  const initialY = GRID_SIZE;
+  const maxLayer = Math.max(0, ...Array.from(layerMap.values()));
+  const layers: string[][] = Array.from({ length: maxLayer + 1 }, () => []);
+  for (const n of originalNodes) {
+    layers[layerMap.get(n.id) ?? 0].push(n.id);
+  }
 
-  for (const root of roots) {
-    if (!positioned.has(root.id)) {
-      assignPositions(root, currentGlobalX, initialY, treeChildren, positioned);
-      currentGlobalX += root._subtreeWidth + X_ROOT_SPACING;
+  const widthOf = (id: string): number => nodeMap.get(id)?.width || NODE_WIDTH;
+  const heightOf = (id: string): number => nodeMap.get(id)?.height || NODE_HEIGHT;
+
+  const rowWidth = (ids: string[]): number => {
+    if (ids.length === 0) return 0;
+    const sumWidths = ids.reduce((acc, id) => acc + widthOf(id), 0);
+    return sumWidths + (ids.length - 1) * X_GAP;
+  };
+
+  const maxRowWidth = Math.max(...layers.map(rowWidth), NODE_WIDTH);
+  const placed = new Map<string, { x: number; y: number }>();
+
+  let currentY = GRID_SIZE;
+  for (let layerIndex = 0; layerIndex < layers.length; layerIndex += 1) {
+    const row = layers[layerIndex];
+    if (row.length === 0) continue;
+
+    if (layerIndex === 0) {
+      row.sort(compareInitial);
+    } else {
+      const barycenter = (id: string): number => {
+        const earlierParents = (dagIncoming.get(id) || []).filter((p) => placed.has(p));
+        if (earlierParents.length === 0) return originalXMap.get(id) ?? 0;
+        const sumCenters = earlierParents.reduce((acc, p) => acc + placed.get(p)!.x + widthOf(p) / 2, 0);
+        return sumCenters / earlierParents.length;
+      };
+      row.sort((a, b) => {
+        const diff = barycenter(a) - barycenter(b);
+        if (diff !== 0) return diff;
+        return compareInitial(a, b);
+      });
     }
+
+    const totalW = rowWidth(row);
+    const earlierParents =
+      row.length === 1
+        ? (dagIncoming.get(row[0]) || []).filter((p) => placed.has(p))
+        : [];
+
+    let startX: number;
+    if (row.length === 1 && earlierParents.length === 1) {
+      const parentId = earlierParents[0];
+      const parentCenter = placed.get(parentId)!.x + widthOf(parentId) / 2;
+      startX = parentCenter - widthOf(row[0]) / 2;
+    } else {
+      startX = GRID_SIZE + (maxRowWidth - totalW) / 2;
+    }
+
+    let cursorX = Math.max(GRID_SIZE, startX);
+    let maxHeightInRow = NODE_HEIGHT;
+    for (const id of row) {
+      placed.set(id, {
+        x: snap(cursorX),
+        y: snap(currentY),
+      });
+      cursorX += widthOf(id) + X_GAP;
+      maxHeightInRow = Math.max(maxHeightInRow, heightOf(id));
+    }
+
+    currentY += maxHeightInRow + Y_GAP;
   }
 
   return originalNodes.map((n) => {
-    const layoutInfo = nodeMap.get(n.id);
-    if (layoutInfo) {
-      return {
-        ...n,
-        x: Math.round(layoutInfo._x / GRID_SIZE) * GRID_SIZE,
-        y: Math.round(layoutInfo._y / GRID_SIZE) * GRID_SIZE,
-      };
-    }
-    return n;
+    const pos = placed.get(n.id);
+    return pos ? { ...n, x: pos.x, y: pos.y } : n;
   });
 };

@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { autoLayoutNodes } from '../services/layoutService';
+import { autoLayoutNodes, recomputeEdgeHandles } from '../services/layoutService';
 import { NodeStatus, type NodeData, type EdgeData } from '../types';
 
 const node = (id: string, x = 0, y = 0): NodeData => ({
@@ -58,5 +58,39 @@ describe('autoLayoutNodes', () => {
       expect(Number.isFinite(n.x)).toBe(true);
       expect(Number.isFinite(n.y)).toBe(true);
     });
+  });
+
+  it('centers multi-parent DAG layers symmetrically with compact gaps', () => {
+    const nodes = [node('p1', 0, 0), node('p2', 40, 0), node('p3', 80, 0), node('child', 0, 0)];
+    const edges = [
+      edge('e1', 'p1', 'child'),
+      edge('e2', 'p2', 'child'),
+      edge('e3', 'p3', 'child'),
+    ];
+    const laidOut = autoLayoutNodes(nodes, edges);
+    const byId = new Map(laidOut.map((n) => [n.id, n]));
+
+    expect(byId.get('p1')!.y).toBe(byId.get('p2')!.y);
+    expect(byId.get('p2')!.y).toBe(byId.get('p3')!.y);
+    expect(byId.get('child')!.y).toBeGreaterThan(byId.get('p1')!.y);
+    // Child x should match middle parent x (centered under the 3-parent row)
+    expect(byId.get('child')!.x).toBe(byId.get('p2')!.x);
+  });
+
+  it('recomputes optimal edge handles for vertical and horizontal edges', () => {
+    const nodes = [
+      { ...node('top', 100, 20), width: 264, height: 128 },
+      { ...node('bottom', 100, 260), width: 264, height: 128 },
+      { ...node('right', 460, 20), width: 264, height: 128 },
+    ];
+    const updated = recomputeEdgeHandles(nodes, [
+      { ...edge('ev', 'top', 'bottom'), sourceHandle: 'right', targetHandle: 'left' },
+      { ...edge('eh', 'top', 'right'), sourceHandle: 'bottom', targetHandle: 'top' },
+    ]);
+
+    expect(updated[0].sourceHandle).toBe('bottom');
+    expect(updated[0].targetHandle).toBe('top');
+    expect(updated[1].sourceHandle).toBe('right');
+    expect(updated[1].targetHandle).toBe('left');
   });
 });

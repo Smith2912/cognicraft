@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { autoLayoutNodes } from './layout.js';
+import { autoLayoutNodes, recomputeEdgeHandles } from './layout.js';
 import { generatePlanMarkdown, parseMarkdownToGraph } from './markdown.js';
 import {
   EdgeData,
@@ -733,6 +733,7 @@ export class CogniCraftStore {
 
     if (input.autoLayout) {
       project.nodes = autoLayoutNodes(project.nodes, project.edges);
+      project.edges = recomputeEdgeHandles(project.nodes, project.edges);
     }
 
     project.updatedAt = Date.now();
@@ -749,6 +750,7 @@ export class CogniCraftStore {
     const doc = this.read();
     const project = this.findProjectOrThrow(doc, projectId);
     project.nodes = autoLayoutNodes(project.nodes, project.edges);
+    project.edges = recomputeEdgeHandles(project.nodes, project.edges);
     project.updatedAt = Date.now();
     this.write(doc);
     return { nodeCount: project.nodes.length, nodes: project.nodes };

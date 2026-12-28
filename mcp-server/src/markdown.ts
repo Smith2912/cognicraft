@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { autoLayoutNodes } from './layout.js';
+import { autoLayoutNodes, recomputeEdgeHandles } from './layout.js';
 import { EdgeData, NODE_HEIGHT, NODE_WIDTH, NodeData, NodeStatus, ProjectRecord } from './types.js';
 
 const getNodeEmoji = (iconId?: string): string => {
@@ -595,9 +595,10 @@ export const parseMarkdownToGraph = (markdown: string): ParsedMarkdownGraph => {
     }
   }
 
+  const laidOutNodes = autoLayoutNodes(nodes, edges);
   return {
-    nodes: autoLayoutNodes(nodes, edges),
-    edges,
+    nodes: laidOutNodes,
+    edges: recomputeEdgeHandles(laidOutNodes, edges),
     inferredName,
   };
 };

@@ -5,7 +5,7 @@ import { appReducer, createInitialAppState, HistoryState, StateUpdater } from '.
 import { getAiProvider } from './services/aiProvider';
 import { buildChatPrompt } from './services/aiPrompts';
 import { generatePlanMarkdown } from './services/markdownService';
-import { autoLayoutNodes } from './services/layoutService';
+import { autoLayoutNodes, recomputeEdgeHandles } from './services/layoutService';
 import { parseAiActionsFromResponse } from './services/aiActions';
 
 // Backend service imports
@@ -1933,9 +1933,10 @@ const App: React.FC<AppProps> = ({ authState }) => {
     if (!currentProjectId || nodes.length < 1) return;
     const laidOutNodes = autoLayoutNodes(nodes, edges);
     setNodesInternal(laidOutNodes);
+    setEdgesInternal(prev => recomputeEdgeHandles(laidOutNodes, prev));
     commitHistory();
     if(canvasRef.current) canvasRef.current.fitView(laidOutNodes);
-  }, [currentProjectId, nodes, edges, commitHistory]);
+  }, [currentProjectId, nodes, edges, commitHistory, setNodesInternal, setEdgesInternal]);
 
 
   const setNodesFromCanvas = useCallback((updater: React.SetStateAction<NodeData[]>) => {
